@@ -39,6 +39,7 @@ require (
 	github.com/refraction-networking/utls v1.8.2 // indirect
 	github.com/theodorsm/covert-dtls v1.5.1 // indirect
 	github.com/urnetwork/glog v0.0.0 // indirect
+	github.com/urnetwork/quic-go v0.0.0 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/exp v0.0.0-20260727155853-b88d891fe743 // indirect
@@ -60,3 +61,5 @@ replace github.com/urnetwork/glog => ../glog
 replace github.com/urnetwork/userwireguard => ../userwireguard
 
 replace gvisor.dev/gvisor => ../gvisor
+
+replace github.com/urnetwork/quic-go => ../quic-go
