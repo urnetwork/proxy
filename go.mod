@@ -65,5 +65,3 @@ replace github.com/urnetwork/quic-go => ../quic-go
 replace github.com/urnetwork/userwireguard => ../userwireguard
 
 replace gvisor.dev/gvisor => ../gvisor
-
-replace github.com/urnetwork/quic-go => ../quic-go
