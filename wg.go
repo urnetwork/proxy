@@ -825,6 +825,20 @@ func (self *WgProxy) ClientCount() int {
 	return len(self.clients)
 }
 
+// PresharedClientCount is how many of the registered clients have a preshared
+// key.
+func (self *WgProxy) PresharedClientCount() int {
+	self.stateLock.RLock()
+	defer self.stateLock.RUnlock()
+	count := 0
+	for _, clientKey := range self.clientKeys {
+		if clientKey.presharedKey != nil {
+			count += 1
+		}
+	}
+	return count
+}
+
 // RuntimeStats exposes the shared UDP receive boundary for server metrics.
 func (self *WgProxy) RuntimeStats() WgRuntimeStats {
 	return WgRuntimeStats{

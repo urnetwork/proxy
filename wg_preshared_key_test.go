@@ -192,6 +192,10 @@ func TestWgProxyClientWithoutPresharedKeyStillConnects(t *testing.T) {
 		t.Fatalf("add clients applied %d, err = %v", len(applied), err)
 	}
 
+	if count := server.wg.PresharedClientCount(); count != 1 {
+		t.Fatalf("PresharedClientCount = %d, want 1 of 2", count)
+	}
+
 	old.start(t, server)
 	old.sendUp(t, udpIPv4Packet(old.ip, onDemandServerIp, []byte("old-up")))
 	old.sendDown(t, udpIPv4Packet(onDemandServerIp, old.ip, []byte("old-down")))
