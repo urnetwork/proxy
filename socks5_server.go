@@ -145,7 +145,7 @@ func (s *socksServer) serveConn(ctx context.Context, conn net.Conn) (err error) 
 	}()
 	defer func() {
 		if r := recover(); r != nil {
-			s.logger().Errorf("[socks]panic serving %v: %v", conn.RemoteAddr(), r)
+			s.logger().Errorf("[socks]panic serving a connection: %v", r)
 			err = fmt.Errorf("socks5: panic: %v", r)
 		}
 	}()

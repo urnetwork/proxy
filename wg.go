@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -346,6 +347,77 @@ func (self *wgTunDevice) BatchSize() int {
 	return self.proxy.BatchSize()
 }
 
+// newWgDeviceLogger bridges the WireGuard device's log to log. The device
+// formats a peer (its abbreviated public key), an endpoint (the client's
+// public address and port) or an error that can quote one into most of its
+// lines, so the bridge keeps each line's text and numbers and writes every
+// other argument as [redacted], whatever logger the embedder passes (owner
+// 2026-12-01: no logs, full stop).
+func newWgDeviceLogger(log connect.Logger) *logger.Logger {
+	return &logger.Logger{
+		Verbosef: func(format string, args ...any) {
+			log.Infof("[wg]"+format, redactWgLogArgs(args)...)
+		},
+		Errorf: func(format string, args ...any) {
+			log.Errorf("[wg]"+format, redactWgLogArgs(args)...)
+		},
+	}
+}
+
+// wgLogRedacted formats as [redacted] under any verb.
+type wgLogRedacted struct{}
+
+func (wgLogRedacted) Format(state fmt.State, verb rune) {
+	io.WriteString(state, "[redacted]")
+}
+
+// redactWgLogArgs keeps a device log line's numbers and replaces every other
+// argument with wgLogRedacted.
+func redactWgLogArgs(args []any) []any {
+	redacted := make([]any, len(args))
+	for i, arg := range args {
+		switch arg.(type) {
+		case int, int8, int16, int32, int64,
+			uint, uint8, uint16, uint32, uint64,
+			float32, float64, bool, time.Duration:
+			redacted[i] = arg
+		default:
+			redacted[i] = wgLogRedacted{}
+		}
+	}
+	return redacted
+}
+
+// wgClientError is one client's failure in a WireGuard operation. Its text is
+// the operation and the failure's kind only: the client's tunnel address names
+// the peer, and the device's own errors can quote the peer's endpoint or
+// allowed ip, so an embedder that logs the error logs neither (owner
+// 2026-12-01: no logs, full stop). errors.Is and errors.As still reach the
+// cause.
+type wgClientError struct {
+	kind  string
+	cause error
+}
+
+func newWgClientError(kind string, cause error) *wgClientError {
+	return &wgClientError{kind: kind, cause: cause}
+}
+
+func (self *wgClientError) Error() string {
+	var ipcErr *device.IPCError
+	if errors.As(self.cause, &ipcErr) {
+		return fmt.Sprintf("%s (IPC error %d)", self.kind, ipcErr.ErrorCode())
+	}
+	return self.kind
+}
+
+func (self *wgClientError) Unwrap() error {
+	return self.cause
+}
+
+// the error of an address with no client, without the address
+var errWgNoClient = errors.New("No client found.")
+
 func NewWgProxyWithDefaults(ctx context.Context) *WgProxy {
 	return NewWgProxy(ctx, DefaultWgProxySettings())
 }
@@ -371,15 +443,7 @@ func NewWgProxy(ctx context.Context, settings *WgProxySettings) *WgProxy {
 		clientKeys:     map[device.NoisePublicKey]*wgClientKey{},
 	}
 
-	logger := &logger.Logger{
-		Verbosef: func(format string, args ...any) {
-			log.Infof("[wg]"+format, args...)
-		},
-		Errorf: func(format string, args ...any) {
-			log.Errorf("[wg]"+format, args...)
-		},
-	}
-	wg.device = device.NewDevice(&wgTunDevice{proxy: wg}, conn.NewDefaultBind(), logger)
+	wg.device = device.NewDevice(&wgTunDevice{proxy: wg}, conn.NewDefaultBind(), newWgDeviceLogger(log))
 
 	if settings.PeersOnDemand {
 		missSettings := device.DefaultPeerMissSettings()
@@ -687,7 +751,7 @@ func (self *WgProxy) addClientsWithLock(clients map[netip.Addr]*WgClient) (appli
 				if err := self.device.IpcSet(&config); err == nil {
 					record([]*wgPeerEntry{entry})
 				} else {
-					returnErr = errors.Join(returnErr, fmt.Errorf("add client %s: %w", entry.addr, err))
+					returnErr = errors.Join(returnErr, newWgClientError("add client: the device refused its peer", err))
 				}
 			}
 		}
@@ -790,7 +854,7 @@ func (self *WgProxy) indexClientsWithLock(entries []*wgPeerEntry, applied map[ne
 		endpointPeers := make([]wgtypes.PeerConfig, 0, len(seeds))
 		for _, seed := range seeds {
 			if _, err := self.device.AddPeerOnDemand(seed.key, seed.clientKey.peerMissConfig()); err != nil {
-				returnErr = errors.Join(returnErr, fmt.Errorf("add client %s: %w", seed.clientKey.addr, err))
+				returnErr = errors.Join(returnErr, newWgClientError("add client: its on-demand peer was not created", err))
 				continue
 			}
 			endpointPeers = append(endpointPeers, wgtypes.PeerConfig{
@@ -801,7 +865,7 @@ func (self *WgProxy) indexClientsWithLock(entries []*wgPeerEntry, applied map[ne
 		}
 		if 0 < len(endpointPeers) {
 			if err := self.device.IpcSet(&wgtypes.Config{Peers: endpointPeers}); err != nil {
-				returnErr = errors.Join(returnErr, err)
+				returnErr = errors.Join(returnErr, newWgClientError("add clients: the device refused their endpoints", err))
 			}
 		}
 	}
@@ -1059,7 +1123,7 @@ func (self *WgProxy) SeedEndpoints(endpoints map[netip.Addr]*net.UDPAddr) (int, 
 	for _, seed := range seeds {
 		if self.settings.PeersOnDemand {
 			if _, err := self.device.AddPeerOnDemand(seed.key, seed.clientKey.peerMissConfig()); err != nil {
-				returnErr = errors.Join(returnErr, fmt.Errorf("seed client %s: %w", seed.clientKey.addr, err))
+				returnErr = errors.Join(returnErr, newWgClientError("seed client: its on-demand peer was not created", err))
 				continue
 			}
 		}
@@ -1078,7 +1142,7 @@ func (self *WgProxy) SeedEndpoints(endpoints map[netip.Addr]*net.UDPAddr) (int, 
 		Peers:        peers,
 	}
 	if err := self.device.IpcSet(&config); err != nil {
-		return 0, errors.Join(returnErr, err)
+		return 0, errors.Join(returnErr, newWgClientError("seed clients: the device refused their endpoints", err))
 	}
 	return len(peers), returnErr
 }
@@ -1104,11 +1168,11 @@ func (self *WgProxy) InitiateHandshake(addr netip.Addr) error {
 		return self.clients[addr]
 	}()
 	if client == nil {
-		return fmt.Errorf("no client for %s", addr)
+		return errors.New("no client for the address")
 	}
 	publicKey, err := wgtypes.ParseKey(client.PublicKey)
 	if err != nil {
-		return fmt.Errorf("parse public key for %s: %w", addr, err)
+		return fmt.Errorf("parse public key: %w", err)
 	}
 	key := device.NoisePublicKey(publicKey)
 	peer := self.device.LookupPeer(key)
@@ -1123,12 +1187,12 @@ func (self *WgProxy) InitiateHandshake(addr netip.Addr) error {
 		if clientKey != nil {
 			peer, err = self.device.AddPeerOnDemand(key, clientKey.peerMissConfig())
 			if err != nil {
-				return fmt.Errorf("create peer for %s: %w", addr, err)
+				return newWgClientError("create the on-demand peer", err)
 			}
 		}
 	}
 	if peer == nil {
-		return fmt.Errorf("no peer for %s", addr)
+		return errors.New("no peer for the address")
 	}
 	return peer.SendHandshakeInitiation(false)
 }
@@ -1184,7 +1248,7 @@ func (self *WgProxy) unregisterClientsWithLock(addedBefore *time.Time, cancelTun
 			publicKey, err := wgtypes.ParseKey(client.PublicKey)
 			if err != nil {
 				// the key parsed when the client was applied, so this is unexpected
-				returnErr = errors.Join(returnErr, fmt.Errorf("remove client %s: %w", addr, err))
+				returnErr = errors.Join(returnErr, fmt.Errorf("remove client: parse public key: %w", err))
 				continue
 			}
 			removals = append(removals, removal{
@@ -1273,7 +1337,7 @@ func (self *WgProxy) unregisterClientsWithLock(addedBefore *time.Time, cancelTun
 				if err := self.device.IpcSet(&config); err == nil {
 					forget([]removal{entry})
 				} else {
-					returnErr = errors.Join(returnErr, fmt.Errorf("remove client %s: %w", entry.addr, err))
+					returnErr = errors.Join(returnErr, newWgClientError("remove client: the device refused the removal", err))
 				}
 			}
 		}
@@ -1316,7 +1380,7 @@ func (self *WgProxy) activateClientSlow(addr netip.Addr) (WgTun, error) {
 	client, ok := self.clients[addr]
 	self.stateLock.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("No client found for %s.", addr)
+		return nil, errWgNoClient
 	}
 
 	tun, err := client.Tun()
@@ -1333,7 +1397,7 @@ func (self *WgProxy) activateClientSlow(addr netip.Addr) (WgTun, error) {
 		self.stateLock.Unlock()
 		self.syncTunReceive(tun, addr)
 		tun.Cancel()
-		return nil, fmt.Errorf("No client found for %s.", addr)
+		return nil, errWgNoClient
 	}
 	self.setActiveClientWithLock(addr, tun)
 	self.stateLock.Unlock()
@@ -1583,27 +1647,27 @@ func createPeerEntries(clients map[netip.Addr]*WgClient) ([]*wgPeerEntry, error)
 
 func createPeerConfig(addr netip.Addr, client *WgClient) (wgtypes.PeerConfig, error) {
 	if client == nil {
-		return wgtypes.PeerConfig{}, fmt.Errorf("nil client for %s", addr)
+		return wgtypes.PeerConfig{}, errors.New("nil client")
 	}
 	if client.Tun == nil {
-		return wgtypes.PeerConfig{}, fmt.Errorf("nil tun factory for %s", addr)
+		return wgtypes.PeerConfig{}, errors.New("nil tun factory")
 	}
 	if !client.ClientIpv4.Is4() {
-		return wgtypes.PeerConfig{}, fmt.Errorf("client %s has invalid ipv4 %s", addr, client.ClientIpv4)
+		return wgtypes.PeerConfig{}, errors.New("client has an invalid ipv4")
 	}
 	if addr != client.ClientIpv4 {
-		return wgtypes.PeerConfig{}, fmt.Errorf("client map key %s does not match client ipv4 %s", addr, client.ClientIpv4)
+		return wgtypes.PeerConfig{}, errors.New("client map key does not match the client ipv4")
 	}
 
 	publicKey, err := wgtypes.ParseKey(client.PublicKey)
 	if err != nil {
-		return wgtypes.PeerConfig{}, fmt.Errorf("parse public key for %s: %w", addr, err)
+		return wgtypes.PeerConfig{}, fmt.Errorf("parse public key: %w", err)
 	}
 	var presharedKey *wgtypes.Key
 	if client.PresharedKey != "" {
 		presharedKey_, err := wgtypes.ParseKey(client.PresharedKey)
 		if err != nil {
-			return wgtypes.PeerConfig{}, fmt.Errorf("parse preshared key for %s: %w", addr, err)
+			return wgtypes.PeerConfig{}, fmt.Errorf("parse preshared key: %w", err)
 		}
 		if presharedKey_ == (wgtypes.Key{}) {
 			// to the protocol an all zero key is no key at all
