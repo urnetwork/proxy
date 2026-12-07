@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,12 +31,17 @@ type socksServer struct {
 	// is offered instead; if non-nil, username/password auth is required.
 	ValidUser func(user, pass, userAddr string) bool
 
-	// Log receives PANICS only. Nothing on the user-driven data path logs — a
-	// client would be able to drive it at line rate. See socks5_stats.go.
+	// Log receives PANICS, and a listener's setup failures, only. Nothing on the
+	// user-driven data path logs — a client would be able to drive it at line
+	// rate. See socks5_stats.go.
 	Log connect.Logger
 
 	stats SocksStats
 	drain drainState
+
+	// replaces socksOriginalDestination, so a test can stand in for a nat in
+	// front of the listener
+	originalDestinationForTest func(net.Conn) (netip.AddrPort, bool)
 }
 
 func newSocksServer(settings *SocksProxySettings) *socksServer {
@@ -82,6 +88,22 @@ func (self *socksServer) serve(ctx context.Context, l net.Listener) error {
 		l.Close()
 	}()
 
+	// the udp relay of every association accepted here, at the listener's own
+	// address and port. It lives as long as the serving scope, past a drain's
+	// listener close, since drained associations keep relaying.
+	sharedRelay, err := listenSocksAssociationRelay(l, self.settings, &self.stats)
+	if err != nil {
+		// associations bind their own ephemeral ports, which a port-forwarding
+		// front does not reach
+		self.logger().Errorf("[socks]the udp relay could not bind the listener's port (%v); udp associate binds per-association ports\n", err)
+	} else if sharedRelay != nil {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			sharedRelay.run(runCtx)
+		}()
+	}
+
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -116,24 +138,26 @@ func (self *socksServer) serve(ctx context.Context, l net.Listener) error {
 			// (a bad handshake, an unreachable destination, a client that hung up).
 			// Logging it would let a client drive unbounded log I/O, so it is not
 			// logged; ServeConn records what it needs in SocksStats.
-			self.serveConn(runCtx, conn)
+			self.serveConn(runCtx, conn, sharedRelay)
 		}()
 	}
 }
 
-// ServeConn serves a single SOCKS5 connection to completion and closes it.
+// ServeConn serves a single SOCKS5 connection to completion and closes it. It
+// has no listener, so an association binds its own relay port.
 func (s *socksServer) ServeConn(ctx context.Context, conn net.Conn) (err error) {
 	if !s.drain.tryEnter() {
 		conn.Close()
 		return errors.New("socks5: proxy is draining")
 	}
-	return s.serveConn(ctx, conn)
+	return s.serveConn(ctx, conn, nil)
 }
 
 // serveConn serves a connection whose drain admission has already been
 // counted. ListenAndServe admits synchronously before goroutine handoff;
-// direct ServeConn callers are admitted by the wrapper above.
-func (s *socksServer) serveConn(ctx context.Context, conn net.Conn) (err error) {
+// direct ServeConn callers are admitted by the wrapper above. sharedRelay is
+// the accepting listener's udp relay, nil for none.
+func (s *socksServer) serveConn(ctx context.Context, conn net.Conn, sharedRelay *socksAssociationRelay) (err error) {
 	// One session per connection, so connection-scoped active tracking covers
 	// CONNECT relays and UDP associations (both block in here for their whole
 	// life).
@@ -176,7 +200,7 @@ func (s *socksServer) serveConn(ctx context.Context, conn net.Conn) (err error) 
 	case cmdConnect:
 		return s.handleConnect(ctx, conn, br, req)
 	case cmdAssociate:
-		return s.handleAssociate(ctx, conn, req)
+		return s.handleAssociate(ctx, conn, req, sharedRelay)
 	default:
 		writeReply(conn, repCommandNotSupported, nil)
 		return fmt.Errorf("socks5: unsupported command %#x", req.Command)
