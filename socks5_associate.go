@@ -330,8 +330,18 @@ func (a *association) openFlow(key string, dst *AddrSpec, client *net.UDPAddr) *
 	conn, err := a.server.Dial(a.ctx, freq, "udp", key)
 	if err != nil {
 		a.stats.AssociateDialErrors.Add(1)
+		outcome := DialOutcome{End: DialEndFailed, Err: err}
+		switch {
+		case a.ctx.Err() != nil:
+			// the association ended
+			outcome.End = DialEndClientGone
+		case errors.Is(err, context.DeadlineExceeded):
+			outcome.End = DialEndTimeout
+		}
+		a.server.reportDialOutcome(freq, "udp", outcome)
 		return nil
 	}
+	a.server.reportDialOutcome(freq, "udp", DialOutcome{End: DialEndDialed})
 
 	f := &udpFlow{
 		key:    key,
