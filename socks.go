@@ -36,6 +36,16 @@ type SocksProxySettings struct {
 	// MaxDatagramSize is the largest UDP payload the associate relay carries.
 	// Larger datagrams are dropped, never truncated.
 	MaxDatagramSize int
+	// AssociateQueueSize is how many datagrams one association holds between the
+	// listener's shared udp relay and the association's forwarder. A datagram
+	// that finds the queue full is dropped and counted, so one slow association
+	// never stalls the relay's other associations. Each queued datagram holds a
+	// buffer of the datagram limit. Non-positive holds one.
+	AssociateQueueSize int
+	// AssociateRelayReadRetryTimeout is how long the listener's shared udp relay
+	// waits after a failed read before it reads again. Non-positive reads again at
+	// once.
+	AssociateRelayReadRetryTimeout time.Duration
 
 	// StatsLogInterval is how often the data path's counters are flushed to the
 	// log (only when they have changed). The data path itself never logs. Zero
@@ -54,6 +64,12 @@ func DefaultSocksProxySettings() *SocksProxySettings {
 		AssociateIdleTimeout: 60 * time.Second,
 		AssociateMaxFlows:    64,
 		MaxDatagramSize:      4096,
+		// a burst a prompt forwarder drains, at most 32 buffers of the datagram
+		// limit for a backlogged association
+		AssociateQueueSize: 32,
+		// a read error on an open socket is transient (no buffer space); never
+		// spin on one
+		AssociateRelayReadRetryTimeout: 100 * time.Millisecond,
 
 		StatsLogInterval: DefaultStatsLogInterval,
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,9 +94,10 @@ type association struct {
 	maxDatagramSize int
 	stats           *SocksStats
 
-	// expected client source from the ASSOCIATE request (may be unset).
-	expectIP   net.IP
-	expectPort int
+	// the address of the control connection's peer, the only address the
+	// first datagram may come from (RFC 1928 §7). Invalid when the control
+	// connection has no ip peer, and then any first source is taken.
+	expectAddr netip.Addr
 
 	mu     sync.Mutex
 	client *net.UDPAddr // pinned client source (first accepted datagram)
@@ -104,23 +106,45 @@ type association struct {
 	wg sync.WaitGroup
 }
 
-// handleAssociate sets up the relay, replies with the bind address (the control
-// connection's local IP + relay port), and holds the association open until the
+// handleAssociate sets up the relay, replies with the address and port the
+// client sends its datagrams to, and holds the association open until the
 // control connection closes or ctx is canceled — then tears everything down and
 // waits for every goroutine and socket to be released before returning.
-func (s *socksServer) handleAssociate(ctx context.Context, conn net.Conn, req *Request) error {
-	localIP := net.IP(net.IPv4zero)
-	if tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
-		localIP = tcpAddr.IP
+//
+// The reply names the address and port the client reached
+// (reachedAddrPort): behind a port-forwarding front the connection's local
+// address is the front's private target, which the client cannot reach. With
+// the listener's shared relay (socks5_associate_relay.go) the relay port is
+// the listener's own, so the front's forward of that port carries the
+// datagrams and the reply names the reached port. Without one the association
+// binds a socket of its own at an ephemeral port, reachable only where nothing
+// forwards in front of the listener.
+func (s *socksServer) handleAssociate(ctx context.Context, conn net.Conn, req *Request, sharedRelay *socksAssociationRelay) error {
+	reachedAddrPort := s.reachedAddrPort(conn)
+
+	var relay associationRelay
+	var bnd *net.UDPAddr
+	if sharedRelay != nil {
+		var expectPort uint16
+		if req.DestAddr != nil && 0 < req.DestAddr.Port && req.DestAddr.Port <= 0xffff {
+			expectPort = uint16(req.DestAddr.Port)
+		}
+		relay = sharedRelay.open(socksPeerAddr(conn), expectPort)
+		bnd = net.UDPAddrFromAddrPort(reachedAddrPort)
+	} else {
+		localIP := net.IP(net.IPv4zero)
+		if tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil {
+			localIP = tcpAddr.IP
+		}
+		udpRelay, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP, Port: 0})
+		if err != nil {
+			writeReply(conn, repServerFailure, nil)
+			return err
+		}
+		relay = udpRelay
+		bnd = &net.UDPAddr{IP: reachedAddrPort.Addr().AsSlice(), Port: udpRelay.LocalAddr().(*net.UDPAddr).Port}
 	}
 
-	relay, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP, Port: 0})
-	if err != nil {
-		writeReply(conn, repServerFailure, nil)
-		return err
-	}
-
-	bnd := &net.UDPAddr{IP: localIP, Port: relay.LocalAddr().(*net.UDPAddr).Port}
 	conn.SetDeadline(time.Time{})
 	if err := writeReply(conn, repSuccess, bnd); err != nil {
 		relay.Close()
@@ -128,6 +152,35 @@ func (s *socksServer) handleAssociate(ctx context.Context, conn net.Conn, req *R
 	}
 
 	return s.serveAssociate(ctx, conn, req, relay)
+}
+
+// The address and port the client connected to: the destination a nat in
+// front of the listener rewrote (warp's per-port dnat to the block's internal
+// address), else the connection's own local address.
+func (self *socksServer) reachedAddrPort(conn net.Conn) netip.AddrPort {
+	originalDestination := socksOriginalDestination
+	if self.originalDestinationForTest != nil {
+		originalDestination = self.originalDestinationForTest
+	}
+	if addrPort, ok := originalDestination(conn); ok {
+		return addrPort
+	}
+	if tcpAddr, ok := conn.LocalAddr().(*net.TCPAddr); ok {
+		addrPort := tcpAddr.AddrPort()
+		return netip.AddrPortFrom(addrPort.Addr().Unmap(), addrPort.Port())
+	}
+	return netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+}
+
+// The ip address of the connection's peer, or an invalid address when the
+// peer is not an ip endpoint.
+func socksPeerAddr(conn net.Conn) netip.Addr {
+	if tcpAddr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		if addr, ok := netip.AddrFromSlice(tcpAddr.IP); ok {
+			return addr.Unmap()
+		}
+	}
+	return netip.Addr{}
 }
 
 // Owns a bound and replied association until all relay work has completed.
@@ -145,11 +198,8 @@ func (self *socksServer) serveAssociate(ctx context.Context, conn net.Conn, req 
 		writeTimeout:    settings.ProxyWriteTimeout,
 		maxDatagramSize: settings.MaxDatagramSize,
 		stats:           &self.stats,
+		expectAddr:      socksPeerAddr(conn),
 		flows:           make(map[string]*udpFlow),
-	}
-	if req.DestAddr != nil {
-		a.expectIP = req.DestAddr.IP
-		a.expectPort = req.DestAddr.Port
 	}
 
 	a.wg.Add(1)
@@ -385,18 +435,21 @@ func (a *association) runTargetToClient(f *udpFlow) {
 	}
 }
 
-// acceptSource pins the client source on the first accepted datagram (subject
-// to the ASSOCIATE request's declared source, if any) and rejects datagrams
-// from any other source thereafter.
+// acceptSource pins the client source on the first accepted datagram and
+// rejects datagrams from any other source thereafter. The first datagram must
+// come from the control connection's peer address (RFC 1928 §7). The
+// request's named address and port are not required of it: a client behind
+// nat names its local address and port, not the ones its datagrams arrive
+// from.
 func (a *association) acceptSource(src *net.UDPAddr) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.client == nil {
-		if a.expectIP != nil && !a.expectIP.IsUnspecified() && !a.expectIP.Equal(src.IP) {
-			return false
-		}
-		if a.expectPort != 0 && a.expectPort != src.Port {
-			return false
+		if a.expectAddr.IsValid() {
+			srcAddr, ok := netip.AddrFromSlice(src.IP)
+			if !ok || srcAddr.Unmap() != a.expectAddr {
+				return false
+			}
 		}
 		a.client = &net.UDPAddr{IP: append(net.IP(nil), src.IP...), Port: src.Port, Zone: src.Zone}
 		return true
