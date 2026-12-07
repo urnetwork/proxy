@@ -4,12 +4,9 @@
 // ports on the proxy hosts: the listener sits at a private address that the
 // client cannot reach, and only the forwarded port, tcp and udp alike, leads
 // to it. It changes the host's iptables, so it runs only when asked
-// (PROXY_DNAT_TEST=1), as root, in a disposable network namespace such as a
-// container with NET_ADMIN:
-//
-//	GOOS=linux go test -c -o proxy.test .
-//	docker run --rm --cap-add NET_ADMIN -v "$PWD:/t" alpine sh -c \
-//	  'apk add -q iptables && PROXY_DNAT_TEST=1 /t/proxy.test -test.run Dnat -test.v'
+// (PROXY_DNAT_TEST=1), as root, in a disposable network namespace. test.sh
+// asks on every pass: test-netns.sh runs it in a container with NET_ADMIN and
+// requires it to pass, and runs it alone too (./test-netns.sh).
 package proxy
 
 import (
