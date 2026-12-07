@@ -151,6 +151,11 @@ const (
 	ConnectRefusalReset
 	// The destination name does not exist. Answered 502.
 	ConnectRefusalNoSuchHost
+	// The proxy has no way to the destination now, and will not have one
+	// within the request's budget: for example a hosted device whose window
+	// has held no exit for longer than its caller waits for one. Answered 503
+	// at once, where a retry would only hold the request to the budget's 504.
+	ConnectRefusalUnavailable
 )
 
 // ConnectRefusal is a dial failure that no retry can change. A dial callback
@@ -183,6 +188,8 @@ func (self *ConnectRefusal) StatusCode() int {
 		return http.StatusProxyAuthRequired
 	case ConnectRefusalForbidden:
 		return http.StatusForbidden
+	case ConnectRefusalUnavailable:
+		return http.StatusServiceUnavailable
 	default:
 		return http.StatusBadGateway
 	}

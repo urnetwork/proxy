@@ -51,6 +51,7 @@ func TestConnectRefusalIsAnsweredWithoutRetry(t *testing.T) {
 		"unknown-proxy.test:443":   ConnectRefusalUnknownProxy,
 		"reset.test:25":            ConnectRefusalReset,
 		"no-such-host.test:443":    ConnectRefusalNoSuchHost,
+		"unavailable.test:443":     ConnectRefusalUnavailable,
 	}
 	statusCodes := map[string]int{
 		"unauthenticated.test:443": http.StatusProxyAuthRequired,
@@ -58,6 +59,7 @@ func TestConnectRefusalIsAnsweredWithoutRetry(t *testing.T) {
 		"unknown-proxy.test:443":   http.StatusBadGateway,
 		"reset.test:25":            http.StatusBadGateway,
 		"no-such-host.test:443":    http.StatusBadGateway,
+		"unavailable.test:443":     http.StatusServiceUnavailable,
 	}
 
 	var dialLock sync.Mutex
@@ -96,8 +98,8 @@ func TestConnectRefusalIsAnsweredWithoutRetry(t *testing.T) {
 	dialLock.Unlock()
 
 	stats := proxy.Stats()
-	if stats.ConnectDialErrors != 5 || stats.ConnectClientsGone != 0 || stats.ConnectTimeouts != 0 {
-		t.Fatalf("stats %+v: want 5 dial errors and no clients gone or timeouts", stats)
+	if stats.ConnectDialErrors != 6 || stats.ConnectClientsGone != 0 || stats.ConnectTimeouts != 0 {
+		t.Fatalf("stats %+v: want 6 dial errors and no clients gone or timeouts", stats)
 	}
 	refused := []uint64{
 		stats.DialRefusedUnauthenticated,
@@ -105,6 +107,7 @@ func TestConnectRefusalIsAnsweredWithoutRetry(t *testing.T) {
 		stats.DialRefusedUnknownProxy,
 		stats.DialRefusedReset,
 		stats.DialRefusedNoSuchHost,
+		stats.DialRefusedUnavailable,
 	}
 	for class, count := range refused {
 		if count != 1 {
@@ -316,6 +319,7 @@ func TestConnectRefusalStatusCodes(t *testing.T) {
 		ConnectRefusalUnknownProxy:    http.StatusBadGateway,
 		ConnectRefusalReset:           http.StatusBadGateway,
 		ConnectRefusalNoSuchHost:      http.StatusBadGateway,
+		ConnectRefusalUnavailable:     http.StatusServiceUnavailable,
 	}
 	for class, statusCode := range want {
 		err := fmt.Errorf("wrapped: %w", NewConnectRefusal(class, errors.New("cause")))
