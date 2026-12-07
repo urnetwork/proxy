@@ -3,14 +3,19 @@
 package proxy
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The live test pipeline snapshots both zsh statuses before selecting the
@@ -135,5 +140,77 @@ func TestNetnsScriptRunsEveryDnatTest(t *testing.T) {
 		if count := strings.Count(script, signature); count != 1 {
 			t.Errorf("%q count = %d; want 1", signature, count)
 		}
+	}
+}
+
+// Without a docker that answers, test-netns.sh fails at once with exactly one
+// line that says why, and never waits on docker for good: with no docker on
+// the PATH, with a docker that cannot reach its server (an empty platform
+// line, then the error, as docker prints them), and with a docker whose
+// server never answers, which ends at the script's docker_wait (20 s).
+func TestNetnsScriptFailsFastWithoutDocker(t *testing.T) {
+	zsh, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("test-netns.sh is a zsh script, and this host has no zsh")
+	}
+	script, err := filepath.Abs("test-netns.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	needs := "TestAssociateBehindDnatLinux needs docker to run in a disposable network namespace"
+	unreachable := "failed to connect to the docker API at unix:///var/run/docker.sock; check if the path is correct and if the daemon is running: dial unix /var/run/docker.sock: connect: no such file or directory"
+	for _, test := range []struct {
+		name string
+		// the docker on the PATH, a shell script; none if empty
+		docker string
+		want   string
+		within time.Duration
+	}{
+		{"no docker on the PATH", "", "test-netns: no docker on PATH; " + needs, 10 * time.Second},
+		{"a docker server that is not running", "#!/bin/sh\necho\necho '" + unreachable + "' >&2\nexit 1\n", "test-netns: the docker server is not reachable (" + unreachable + "); " + needs, 10 * time.Second},
+		{"a docker server that never answers", "#!/bin/sh\nexec sleep 300\n", "test-netns: the docker server did not answer within 20s (is docker running?); " + needs, 40 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			bin := filepath.Join(home, "bin")
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// with no docker, only the empty bin: a host's own docker is never found
+			path := bin
+			if test.docker != "" {
+				if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(test.docker), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				path += string(os.PathListSeparator) + "/usr/bin" + string(os.PathListSeparator) + "/bin"
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), test.within+30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, zsh, script)
+			cmd.Env = []string{"PATH=" + path, "HOME=" + home, "TMPDIR=" + home}
+			cmd.WaitDelay = 5 * time.Second
+			stdout, stderr := &bytes.Buffer{}, &bytes.Buffer{}
+			cmd.Stdout, cmd.Stderr = stdout, stderr
+			start := time.Now()
+			err := cmd.Run()
+			elapsed := time.Since(start)
+			if ctx.Err() != nil {
+				t.Fatalf("test-netns.sh still waited on docker after %s; stderr %q", elapsed.Round(time.Second), stderr.String())
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Errorf("test-netns.sh ended with %v; want exit status 1", err)
+			}
+			if elapsed > test.within {
+				t.Errorf("test-netns.sh failed after %s; want within %s", elapsed.Round(time.Second), test.within)
+			}
+			if stderr.String() != test.want+"\n" {
+				t.Errorf("test-netns.sh wrote %q; want the one line %q", stderr.String(), test.want)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("test-netns.sh wrote %q to stdout; want nothing", stdout.String())
+			}
+		})
 	}
 }

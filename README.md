@@ -58,7 +58,9 @@ Before you begin, ensure you have:
 `./test.sh` runs every package's tests, then `./test-netns.sh`: the linux
 tests that change iptables (the SOCKS5 UDP ASSOCIATE test behind a per-port
 dnat) in a disposable container with NET_ADMIN. That step needs docker, which
-the build's test stage (`BUILD_TEST`) already requires.
+the build's test stage (`BUILD_TEST`) already requires. Without docker on the
+PATH, or with a docker server that is not running or does not answer within
+20 seconds, it fails at once with one line that says which.
 
 ## Troubleshooting
 

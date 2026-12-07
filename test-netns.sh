@@ -29,13 +29,45 @@ cd "$proxy_dir" || exit $?
 netns_tests=(TestAssociateBehindDnatLinux)
 netns_image=alpine:3.24
 
+# Docker comes first, and each way it can be missing fails at once with one
+# line that says which: no docker on the PATH, a docker server that is not
+# running or refuses, or one that does not answer within docker_wait seconds
+# (a docker that cannot reach its server can wait on it for good, and the
+# test would hang instead of failing).
+docker_wait=20
+netns_needs="${netns_tests[*]} needs docker to run in a disposable network namespace"
 if ! command -v docker >/dev/null 2>&1; then
-    echo "test-netns: docker is required to run ${netns_tests[*]} in a disposable network namespace" >&2
+    echo "test-netns: no docker on PATH; $netns_needs" >&2
     exit 1
 fi
-docker_platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>&1)
-if [[ $? != 0 ]]; then
-    echo "test-netns: the docker server is not reachable: $docker_platform" >&2
+
+netns_dir=$(mktemp -d "${TMPDIR:-/tmp}/proxy-netns.XXXXXX") || exit $?
+trap 'rm -rf "$netns_dir"' EXIT
+netns_binary="$netns_dir/proxy-netns.test"
+netns_log="$netns_dir/run.log"
+
+# the wait is read from the clock, so a loaded host's slow polls cannot stretch it
+typeset -F SECONDS
+docker version --format '{{.Server.Os}}/{{.Server.Arch}}' >"$netns_dir/docker.out" 2>"$netns_dir/docker.err" </dev/null &
+docker_probe=$!
+docker_start=$SECONDS
+while kill -0 $docker_probe 2>/dev/null; do
+    if (( SECONDS - docker_start >= docker_wait )); then
+        kill $docker_probe 2>/dev/null
+        echo "test-netns: the docker server did not answer within ${docker_wait}s (is docker running?); $netns_needs" >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+wait $docker_probe
+docker_status=$?
+# docker prints an empty platform line, then its error: each one's last line
+# that says anything
+docker_out=(${(f)"$(<"$netns_dir/docker.out")"})
+docker_err=(${(f)"$(<"$netns_dir/docker.err")"})
+docker_platform=${docker_out[-1]}
+if [[ $docker_status != 0 ]]; then
+    echo "test-netns: the docker server is not reachable (${docker_err[-1]:-docker version exited with status $docker_status}); $netns_needs" >&2
     exit 1
 fi
 case "$docker_platform" in
@@ -45,11 +77,6 @@ case "$docker_platform" in
         exit 1
         ;;
 esac
-
-netns_dir=$(mktemp -d "${TMPDIR:-/tmp}/proxy-netns.XXXXXX") || exit $?
-trap 'rm -rf "$netns_dir"' EXIT
-netns_binary="$netns_dir/proxy-netns.test"
-netns_log="$netns_dir/run.log"
 
 if ! CGO_ENABLED=0 GOOS=linux GOARCH=${docker_platform#linux/} go test -c -o "$netns_binary" .; then
     echo "test-netns: the linux test binary did not build" >&2
