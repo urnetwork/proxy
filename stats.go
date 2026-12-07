@@ -43,6 +43,7 @@ type HttpStats struct {
 	DialRefusedUnknownProxy    atomic.Uint64 // 502
 	DialRefusedReset           atomic.Uint64 // 502
 	DialRefusedNoSuchHost      atomic.Uint64 // 502
+	DialRefusedUnavailable     atomic.Uint64 // 503
 }
 
 // HttpStatsSnapshot is a plain-value copy of HttpStats, for reporting.
@@ -63,6 +64,7 @@ type HttpStatsSnapshot struct {
 	DialRefusedUnknownProxy    uint64
 	DialRefusedReset           uint64
 	DialRefusedNoSuchHost      uint64
+	DialRefusedUnavailable     uint64
 }
 
 func (self *HttpStats) Snapshot() HttpStatsSnapshot {
@@ -83,6 +85,7 @@ func (self *HttpStats) Snapshot() HttpStatsSnapshot {
 		DialRefusedUnknownProxy:    self.DialRefusedUnknownProxy.Load(),
 		DialRefusedReset:           self.DialRefusedReset.Load(),
 		DialRefusedNoSuchHost:      self.DialRefusedNoSuchHost.Load(),
+		DialRefusedUnavailable:     self.DialRefusedUnavailable.Load(),
 	}
 }
 
@@ -99,6 +102,8 @@ func (self *HttpStats) countRefusal(class ConnectRefusalClass) {
 		self.DialRefusedReset.Add(1)
 	case ConnectRefusalNoSuchHost:
 		self.DialRefusedNoSuchHost.Add(1)
+	case ConnectRefusalUnavailable:
+		self.DialRefusedUnavailable.Add(1)
 	}
 }
 
