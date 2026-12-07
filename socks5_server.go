@@ -30,6 +30,10 @@ type socksServer struct {
 	// is offered instead; if non-nil, username/password auth is required.
 	ValidUser func(user, pass, userAddr string) bool
 
+	// ReportDialOutcome, when set, receives how each CONNECT's and each UDP
+	// flow's dial ended (SocksProxy.ReportDialOutcome). Nil reports nothing.
+	ReportDialOutcome func(req *Request, network string, outcome DialOutcome)
+
 	// Log receives PANICS only. Nothing on the user-driven data path logs — a
 	// client would be able to drive it at line rate. See socks5_stats.go.
 	Log connect.Logger
@@ -231,13 +235,38 @@ func (s *socksServer) negotiate(conn net.Conn, br *bufio.Reader) (*AuthContext, 
 }
 
 // handleConnect handles a CONNECT request: dial the target, reply, then relay.
+//
+// The client is watched while the dial runs, as an http CONNECT's is
+// (watchClientClose): a client that hangs up cancels the dial's context, so an
+// abandoned dial ends then rather than at the end of its own budget. The watch
+// reads the client, so whatever the client sends ahead of the reply is kept and
+// relayed first, after the bytes the request's reader had already buffered.
 func (s *socksServer) handleConnect(ctx context.Context, conn net.Conn, br *bufio.Reader, req *Request) error {
-	target, err := s.Dial(ctx, req, "tcp", req.DestAddr.String())
+	buffered := drainBuffered(br)
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	defer dialCancel()
+	// the handshake's read deadline bounds negotiation; while the dial runs,
+	// its expiry would read as the client leaving
+	conn.SetReadDeadline(time.Time{})
+	watch := watchClientClose(dialCtx, dialCancel, conn)
+	target, err := s.Dial(dialCtx, req, "tcp", req.DestAddr.String())
+	early := watch.stop()
 	if err != nil {
 		s.stats.ConnectDialErrors.Add(1)
+		outcome := DialOutcome{End: DialEndFailed, Err: err}
+		switch {
+		case dialCtx.Err() != nil:
+			// the client left, or the proxy is shutting down
+			s.stats.ConnectClientsGone.Add(1)
+			outcome.End = DialEndClientGone
+		case errors.Is(err, context.DeadlineExceeded):
+			outcome.End = DialEndTimeout
+		}
+		s.reportDialOutcome(req, "tcp", outcome)
 		writeReply(conn, socksReplyCodeForDialError(err), nil)
 		return fmt.Errorf("socks5: connect %s: %w", req.DestAddr, err)
 	}
+	s.reportDialOutcome(req, "tcp", DialOutcome{End: DialEndDialed})
 	defer target.Close()
 
 	// The data phase manages its own deadlines.
@@ -252,11 +281,18 @@ func (s *socksServer) handleConnect(ctx context.Context, conn net.Conn, br *bufi
 	return socksRelayConns(
 		relayCtx,
 		cancel,
-		relayEndpoint{Reader: socksDeadlineReader{Reader: br, conn: conn}, Writer: conn},
+		relayEndpoint{Reader: newClientConnReader(conn, buffered, early), Writer: conn},
 		relayEndpoint{Reader: target, Writer: target},
 		s.settings.ProxyReadTimeout,
 		s.settings.ProxyWriteTimeout,
 	)
+}
+
+// Reports how one dial ended, when the server has a ReportDialOutcome.
+func (s *socksServer) reportDialOutcome(req *Request, network string, outcome DialOutcome) {
+	if s.ReportDialOutcome != nil {
+		s.ReportDialOutcome(req, network, outcome)
+	}
 }
 
 // socksReplyCodeForDialError maps a dial error to a SOCKS5 reply code, handling both

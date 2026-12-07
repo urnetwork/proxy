@@ -117,6 +117,12 @@ type HttpProxy struct {
 	// so an in-flight dial cannot outlive the client that requested it.
 	ConnectDialWithRequest func(r *http.Request, network string, addr string) (net.Conn, error)
 	GetTlsConfigForClient  func(*tls.ClientHelloInfo) (*tls.Config, error)
+	// ReportDialOutcome, when set, is called once for each CONNECT and each
+	// forwarded request when its dial phase ends, with how it ended and its
+	// last attempt's error (DialOutcome): one outcome for a request however
+	// many attempts its budget held. It runs on the request's goroutine before
+	// the request is answered or relayed, so it must return promptly.
+	ReportDialOutcome func(r *http.Request, outcome DialOutcome)
 }
 
 func NewHttpProxy(settings *HttpProxySettings) *HttpProxy {
@@ -497,6 +503,7 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &refusal) {
 			// no retry can change a refusal
 			self.stats.countRefusal(refusal.Class)
+			self.reportDialOutcome(r, DialOutcome{End: DialEndRefused, Err: err})
 			watch.stop()
 			httpError(conn, refusal.StatusCode(), err)
 			return
@@ -512,15 +519,18 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 			if handleCtx.Err() != nil {
 				// the client dropped the CONNECT, or the proxy is shutting down
 				self.stats.ConnectClientsGone.Add(1)
+				self.reportDialOutcome(r, DialOutcome{End: DialEndClientGone, Err: err})
 				httpError(conn, http.StatusBadGateway, err)
 			} else {
 				self.stats.ConnectTimeouts.Add(1)
+				self.reportDialOutcome(r, DialOutcome{End: DialEndTimeout, Err: err})
 				httpError(conn, http.StatusGatewayTimeout, err)
 			}
 			return
 		}
 		backoff = min(2*backoff, max(backoff, maxProxyConnectBackoff))
 	}
+	self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
 	defer proxyConn.Close()
 
 	// End the watch before the data phase and recover anything the client sent
@@ -569,6 +579,10 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 	// dialFailed records that an attempt died before the request could reach the
 	// origin, which makes the attempt safe to retry whatever the method.
 	var dialFailed atomic.Bool
+	// For the request's outcome: whether this attempt's dial returned a
+	// connection, and the error of its failed dial.
+	var dialed atomic.Bool
+	var dialErr atomic.Pointer[error]
 	dialOwner := newHttpDialOwner(handleCtx)
 
 	tr := &http.Transport{
@@ -578,6 +592,9 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 					conn, err := self.connectDial(ctx, r, network, addr)
 					if err != nil {
 						dialFailed.Store(true)
+						dialErr.Store(&err)
+					} else {
+						dialed.Store(true)
 					}
 					return conn, err
 				}, func() (net.Conn, error) {
@@ -594,9 +611,24 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 	// handler's drain admission until every callback and connection is retired.
 	defer dialOwner.closeAndWait(tr.CloseIdleConnections)
 
+	// The outcome of the request whose attempt ended in err: its failed dial's
+	// error where it has one, the client's departure, or a dial that failed.
+	failedOutcome := func(err error) DialOutcome {
+		outcome := DialOutcome{End: DialEndFailed, Err: err}
+		if failed := dialErr.Load(); failed != nil {
+			outcome.Err = *failed
+		}
+		if handleCtx.Err() != nil {
+			outcome.End = DialEndClientGone
+		}
+		return outcome
+	}
+
 	var response *http.Response
 	for {
 		dialFailed.Store(false)
+		dialed.Store(false)
+		dialErr.Store(nil)
 		r2 := cloneProxyRequest(handleCtx, r, bodyBytes)
 		reconnect := connect.NewPacedReconnect(self.proxyConnectTimeout())
 		response, err = tr.RoundTrip(r2)
@@ -609,6 +641,9 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 			if errors.As(err, &refusal) {
 				// no retry can change a refusal
 				self.stats.countRefusal(refusal.Class)
+				refused := failedOutcome(err)
+				refused.End = DialEndRefused
+				self.reportDialOutcome(r, refused)
 				if refusal.StatusCode() == http.StatusProxyAuthRequired {
 					w.Header().Set("Proxy-Authenticate", proxyAuthenticateChallenge)
 				}
@@ -618,6 +653,13 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 		}
 		if !dialFailed.Load() && !isReplayable(r) {
 			self.stats.RequestsNotReplayed.Add(1)
+			// a request dialed and sent ended its dial phase dialed, whatever
+			// the origin did with it
+			if dialed.Load() {
+				self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
+			} else {
+				self.reportDialOutcome(r, failedOutcome(err))
+			}
 			// RoundTrip can fail after the request was fully sent, so a
 			// non-idempotent request may already have taken effect at the origin.
 			// Replaying it could duplicate that effect: fail instead of retrying.
@@ -626,11 +668,14 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-handleCtx.Done():
+			// the client left, or the proxy is shutting down
+			self.reportDialOutcome(r, failedOutcome(err))
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		case <-reconnect.After():
 		}
 	}
+	self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
 	defer response.Body.Close()
 
 	isUpgrade := response.StatusCode == http.StatusSwitchingProtocols

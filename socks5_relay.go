@@ -2,26 +2,8 @@ package proxy
 
 import (
 	"context"
-	"io"
-	"net"
 	"time"
 )
-
-// socksDeadlineReader lets the CONNECT data path read buffered handshake bytes (via
-// the bufio.Reader) while still driving read deadlines on the underlying
-// connection, which the relay needs to apply read timeouts and to force a
-// blocked read to return on teardown.
-//
-// It also forwards CloseWrite so the relay can propagate a half-close to the
-// client (see `socksRelayConns`); the embedded bufio.Reader would otherwise hide it.
-type socksDeadlineReader struct {
-	io.Reader
-	conn net.Conn
-}
-
-func (self socksDeadlineReader) SetReadDeadline(t time.Time) error {
-	return self.conn.SetReadDeadline(t)
-}
 
 // socksRelayConns shuttles bytes in both directions until the relay ends or ctx is
 // canceled, then forces any parked direction to unwind. Cancellation closes both

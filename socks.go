@@ -84,6 +84,11 @@ type SocksProxy struct {
 
 	ConnectDialWithRequest func(ctx context.Context, r SocksRequest, network string, addr string) (net.Conn, error)
 	ValidUser              func(user string, password string, userAddr string) bool
+	// ReportDialOutcome, when set, is called once for each CONNECT and each
+	// UDP flow of an association when its dial ends, with the dial's network
+	// and how it ended (DialOutcome). It runs on the request's goroutine
+	// before the request is answered or relayed, so it must return promptly.
+	ReportDialOutcome func(r SocksRequest, network string, outcome DialOutcome)
 }
 
 func NewSocksProxy(settings *SocksProxySettings) *SocksProxy {
@@ -176,6 +181,13 @@ func (self *SocksProxy) newServer() *socksServer {
 		}, func() (net.Conn, error) {
 			return nil, fmt.Errorf("Unexpected error")
 		})
+	}
+	if reportDialOutcome := self.ReportDialOutcome; reportDialOutcome != nil {
+		server.ReportDialOutcome = func(r *Request, network string, outcome DialOutcome) {
+			connect.HandleError(func() {
+				reportDialOutcome(r, network, outcome)
+			})
+		}
 	}
 	// nil ValidUser means no-auth allowed, preserving pre-rewrite behavior
 	if validUser := self.ValidUser; validUser != nil {
