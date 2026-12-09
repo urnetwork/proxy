@@ -9,6 +9,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
@@ -16,7 +17,8 @@ import (
 )
 
 // Serves s on a listener of its own, as ListenAndServe does, and returns its
-// address and a stop that joins the serving scope.
+// address and a stop that joins the serving scope. It returns once the server
+// answers on the listener, so the shared relay's port is bound by then.
 func startListenerServer(t *testing.T, s *socksServer) (*net.TCPAddr, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -42,7 +44,24 @@ func startListenerServer(t *testing.T, s *socksServer) (*net.TCPAddr, func()) {
 		}
 	}
 	t.Cleanup(stop)
+	awaitServing(t, ln.Addr().String())
 	return ln.Addr().(*net.TCPAddr), stop
+}
+
+// Waits until the server at addr answers a method selection. serve binds the
+// shared relay before it accepts, so the relay's port is bound by then; a
+// datagram sent to the port earlier finds no socket, and the kernel drops it
+// uncounted. A tcp connect alone proves nothing, since the kernel completes
+// it from the backlog before an accept. The connection ends without a
+// request, so it opens no association.
+func awaitServing(t *testing.T, addr string) {
+	t.Helper()
+	tc := dialClient(t, addr)
+	defer tc.close()
+	tc.mustWrite([]byte{socksVersion, 2, methodNoAuth, methodUserPass})
+	if _, err := io.ReadFull(tc.conn, make([]byte, 2)); err != nil {
+		t.Fatalf("the server did not answer on its listener: %v", err)
+	}
 }
 
 // The reply names the listener's own port, which a front forwards for udp as
