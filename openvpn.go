@@ -218,7 +218,7 @@ type OpenVpnStats struct {
 
 // The bounded refusal labels.
 var ovpnRefusalLabels = []string{
-	"unknown_profile", "rate_limited", "max_sessions", "bad_packet",
+	"unknown_profile", "rate_limited", "max_sessions", "bad_packet", "replay",
 	"tls", "tls_version", "tls_suite", "user_pass", "client_options",
 	"authorize", "establish",
 }
@@ -245,9 +245,12 @@ type OpenVpnProxy struct {
 	attachLock sync.Mutex
 	attached   map[string]*ovpnTunnel
 
-	limiter        *rate.Limiter
-	sourceLock     sync.Mutex
-	sourceLimiters map[netip.Addr]*ovpnSourceLimit
+	limiter    *rate.Limiter
+	sourceLock sync.Mutex
+	// keyed by source address and by profile id
+	sourceLimiters map[any]*ovpnSourceLimit
+	// the client session ids of recent resets, against replays
+	seenResets map[ovpnSessionId]time.Time
 
 	listenerLock sync.Mutex
 	closers      []io.Closer
@@ -301,7 +304,8 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 		proxySessions:  map[string]*ovpnSession{},
 		attached:       map[string]*ovpnTunnel{},
 		limiter:        rate.NewLimiter(rate.Limit(settings.NewSessionsPerSecond), max(1, settings.NewSessionsBurst)),
-		sourceLimiters: map[netip.Addr]*ovpnSourceLimit{},
+		sourceLimiters: map[any]*ovpnSourceLimit{},
+		seenResets:     map[ovpnSessionId]time.Time{},
 		refusals:       refusals,
 		keyExchanges:   map[string]uint64{},
 		cipherSuites:   map[string]uint64{},
@@ -582,22 +586,67 @@ func (self *OpenVpnProxy) sessionList() []*ovpnSession {
 	return sessions
 }
 
-// Whether a new session from the source may start now: one global budget
-// and one per source address.
-func (self *OpenVpnProxy) allowNewSession(source netip.Addr, now time.Time) bool {
+// Whether a new session may start now: one global budget, one per source
+// address and one per profile, so neither a busy address nor a leaked profile
+// takes the bridge's.
+func (self *OpenVpnProxy) allowNewSession(source netip.Addr, profileId OpenVpnProfileId, now time.Time) bool {
 	self.sourceLock.Lock()
-	limit, ok := self.sourceLimiters[source]
-	if !ok {
-		limit = &ovpnSourceLimit{limiter: rate.NewLimiter(
-			rate.Limit(self.settings.SourceNewSessionsPerMinute/60),
-			max(1, self.settings.SourceNewSessionsBurst),
-		)}
-		self.sourceLimiters[source] = limit
+	limit := func(key any) *ovpnSourceLimit {
+		limit, ok := self.sourceLimiters[key]
+		if !ok {
+			limit = &ovpnSourceLimit{limiter: rate.NewLimiter(
+				rate.Limit(self.settings.SourceNewSessionsPerMinute/60),
+				max(1, self.settings.SourceNewSessionsBurst),
+			)}
+			self.sourceLimiters[key] = limit
+		}
+		limit.lastUsed = now
+		return limit
 	}
-	limit.lastUsed = now
-	sourceAllowed := limit.limiter.AllowN(now, 1)
+	sourceAllowed := limit(source).limiter.AllowN(now, 1)
+	profileAllowed := limit(profileId).limiter.AllowN(now, 1)
 	self.sourceLock.Unlock()
-	return sourceAllowed && self.limiter.AllowN(now, 1)
+	return sourceAllowed && profileAllowed && self.limiter.AllowN(now, 1)
+}
+
+// Whether a session was made for the client session id in the last two
+// handshake times.
+func (self *OpenVpnProxy) resetSeen(sessionId ovpnSessionId, now time.Time) bool {
+	self.sourceLock.Lock()
+	defer self.sourceLock.Unlock()
+	seen, ok := self.seenResets[sessionId]
+	return ok && now.Sub(seen) < 2*self.settings.HandshakeTimeout
+}
+
+// Remembers the client session id of a session made, at most MaxSessions of
+// them; past that the oldest are forgotten first.
+func (self *OpenVpnProxy) noteReset(sessionId ovpnSessionId, now time.Time) {
+	self.sourceLock.Lock()
+	defer self.sourceLock.Unlock()
+	if self.settings.MaxSessions <= len(self.seenResets) {
+		self.forgetResetsWithLock(now, true)
+	}
+	self.seenResets[sessionId] = now
+}
+
+func (self *OpenVpnProxy) forgetResetsWithLock(now time.Time, full bool) {
+	cutoff := now.Add(-2 * self.settings.HandshakeTimeout)
+	for sessionId, seen := range self.seenResets {
+		if seen.Before(cutoff) {
+			delete(self.seenResets, sessionId)
+		}
+	}
+	if full && self.settings.MaxSessions <= len(self.seenResets) {
+		// all recent: forget half, any half
+		n := len(self.seenResets) / 2
+		for sessionId := range self.seenResets {
+			if n == 0 {
+				break
+			}
+			delete(self.seenResets, sessionId)
+			n -= 1
+		}
+	}
 }
 
 func (self *OpenVpnProxy) runMaintenance() {
@@ -622,11 +671,12 @@ func (self *OpenVpnProxy) runMaintenance() {
 		if time.Minute <= now.Sub(lastSourceSweep) {
 			lastSourceSweep = now
 			self.sourceLock.Lock()
-			for source, limit := range self.sourceLimiters {
+			for key, limit := range self.sourceLimiters {
 				if 10*time.Minute < now.Sub(limit.lastUsed) {
-					delete(self.sourceLimiters, source)
+					delete(self.sourceLimiters, key)
 				}
 			}
+			self.forgetResetsWithLock(now, false)
 			self.sourceLock.Unlock()
 		}
 	}
@@ -818,10 +868,9 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 		self.countRefusal("bad_packet")
 		return nil, errOvpnBadReset
 	}
-	if !self.allowNewSession(transport.remote().Addr(), now) {
-		self.countRefusal("rate_limited")
-		return nil, errOvpnRateLimited
-	}
+	// The budgets below count only resets that authenticate: junk from
+	// spoofed sources, which costs a WKc check of a few microseconds, must
+	// not spend the new sessions real clients need.
 	wrapped, wkc, err := splitOvpnWkc(packet)
 	if err != nil {
 		self.countRefusal("bad_packet")
@@ -863,6 +912,19 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 		self.countRefusal("bad_packet")
 		return nil, errOvpnBadReset
 	}
+	// A client starts each session with a new random session id, so a reset
+	// whose session id was seen is a replay, from wherever it comes; a resend
+	// from the client's own address reached its session before this.
+	if self.resetSeen(h.sessionId, now) {
+		self.countRefusal("replay")
+		return nil, errOvpnReplay
+	}
+	if !self.allowNewSession(transport.remote().Addr(), profileId, now) {
+		// not noted as seen: the client's resends may try again
+		self.countRefusal("rate_limited")
+		return nil, errOvpnRateLimited
+	}
+	self.noteReset(h.sessionId, now)
 	serverSessionId, err := newOvpnSessionId()
 	if err != nil {
 		return nil, err

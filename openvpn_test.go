@@ -1021,3 +1021,82 @@ func TestOpenVpnClientConnectsOverIpv6(t *testing.T) {
 		})
 	}
 }
+
+// A client's hard reset, built from a profile's tls-crypt-v2 key as a client
+// builds it: the reset packet, wrapped, with the WKc appended.
+func ovpnTestReset(t testing.TB, profile *OpenVpnIssuedProfile, sessionId ovpnSessionId) []byte {
+	t.Helper()
+	kc, wkc, err := ParseOpenVpnTlsCryptV2ClientKeyPem([]byte(profile.TlsCryptV2KeyPem))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := newOvpnTlsCryptKeys(kc, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := keys.wrap(ovpnTlsCryptHeader{
+		header:    ovpnHeader(ovpnOpHardResetClientV3, 0),
+		sessionId: sessionId,
+		packetId:  0x0f000001,
+		netTime:   uint32(time.Now().Unix()),
+	}, appendOvpnControlMessage(nil, &ovpnControlMessage{hasMessageId: true, messageId: 0}))
+	return append(packet, wkc...)
+}
+
+// Whether the bridge answers a packet sent from a socket of its own.
+func ovpnTestAnswered(t testing.TB, port int, packet []byte) bool {
+	t.Helper()
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(packet); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 2048)
+	n, err := conn.Read(buf)
+	return err == nil && 0 < n && ovpnOpcode(buf[0]) == ovpnOpHardResetServerV2
+}
+
+// Junk that does not authenticate spends no new session budget; a captured
+// reset replayed from another address gets no answer.
+func TestOpenVpnResetBudgetsCountOnlyAuthenticatedResets(t *testing.T) {
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+		settings.NewSessionsPerSecond = 0.001
+		settings.NewSessionsBurst = 2
+	})
+	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-budget", newOvpnTestTun())
+
+	junk := ovpnTestReset(t, profile, ovpnSessionId{9})
+	junk[len(junk)-40] ^= 0xff
+	for range 10 {
+		if ovpnTestAnswered(t, bridge.udpPort, junk) {
+			t.Fatalf("junk was answered")
+		}
+	}
+	if bridge.proxy.Stats().Refusals["bad_packet"] < 10 {
+		t.Fatalf("refusals = %v", bridge.proxy.Stats().Refusals)
+	}
+
+	reset := ovpnTestReset(t, profile, ovpnSessionId{1, 2, 3, 4, 5, 6, 7, 8})
+	if !ovpnTestAnswered(t, bridge.udpPort, reset) {
+		t.Fatalf("a valid reset after the junk was not answered")
+	}
+	// the same reset from another address (a new socket's port)
+	if ovpnTestAnswered(t, bridge.udpPort, reset) {
+		t.Fatalf("a replayed reset was answered")
+	}
+	if bridge.proxy.Stats().Refusals["replay"] != 1 {
+		t.Fatalf("refusals = %v", bridge.proxy.Stats().Refusals)
+	}
+	// a second real one fits the burst of 2; a third does not
+	if !ovpnTestAnswered(t, bridge.udpPort, ovpnTestReset(t, profile, ovpnSessionId{2})) {
+		t.Fatalf("the second reset was not answered")
+	}
+	if ovpnTestAnswered(t, bridge.udpPort, ovpnTestReset(t, profile, ovpnSessionId{3})) {
+		t.Fatalf("a reset over the budget was answered")
+	}
+}
