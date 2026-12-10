@@ -900,11 +900,13 @@ func (self *ovpnSession) establish(peerInfo *ovpnPeerInfo, dataKey *ovpnDataKey)
 }
 
 // Makes a renegotiated key the one that encrypts. The key before it decrypts
-// for KeyTransitionTimeout more, for what the client sent before it switched.
+// for KeyTransitionTimeout more, for what the client sent before it switched;
+// every finished key before that goes now, so a key id is free again by the
+// time the ids wrap (1 to 7) however often the client renegotiates.
 func (self *ovpnSession) installDataKey(dataKey *ovpnDataKey) {
 	self.lock.Lock()
+	defer self.lock.Unlock()
 	self.lastPrimaryKeyTime = dataKey.created
-	self.lock.Unlock()
 	old := self.dataKeys.Load()
 	next := &ovpnDataKeys{primary: dataKey}
 	if old != nil && old.primary != nil {
@@ -912,6 +914,13 @@ func (self *ovpnSession) installDataKey(dataKey *ovpnDataKey) {
 		next.previousUntil = time.Now().Add(self.proxy.settings.KeyTransitionTimeout)
 	}
 	self.dataKeys.Store(next)
+	for keyId, keyState := range self.keyStates {
+		if keyId == dataKey.keyId || (next.previous != nil && keyId == next.previous.keyId) || !keyState.done {
+			continue
+		}
+		keyState.control.Close()
+		delete(self.keyStates, keyId)
+	}
 }
 
 // Handles one data packet: an IP packet for the tunnel, a ping, or an OCC

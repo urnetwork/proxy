@@ -821,6 +821,58 @@ func TestOpenVpnRevokeEndsLiveSession(t *testing.T) {
 	}
 }
 
+// A proxy removed while its profile is in use: the device cannot open, and
+// the session ends with a reason.
+func TestOpenVpnClientGoneEndsSession(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	var profileId OpenVpnProfileId
+	copy(profileId[:], connect.NewId().Bytes())
+	profile, err := pki.issuer.IssueProfile(profileId, "127.0.0.1", bridge.udpPort, OpenVpnTransportUdp, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge.proxy.AddClients(&OpenVpnClient{
+		ProfileId:         profileId,
+		CertificateSha256: profile.CertificateSha256,
+		ProxyKey:          "proxy-gone",
+		Tun: func() (WgTun, error) {
+			return nil, fmt.Errorf("open: %w", ErrOpenVpnClientGone)
+		},
+	})
+	client := runOvpnTestClient(t, binary, profile.Ovpn)
+	client.waitFor(t, "AUTH_FAILED,this proxy was removed", 30*time.Second)
+	if !client.waitExit(10 * time.Second) {
+		t.Fatalf("the client did not stop:\n%s", client.output())
+	}
+}
+
+// Key ids run 1 to 7 and wrap: a client that renegotiates more often than a
+// replaced key retires keeps going past the wrap.
+func TestOpenVpnClientRenegotiatesPastKeyIdWrap(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+		settings.PingInterval = 1 * time.Second
+		settings.PingRestart = 6 * time.Second
+		settings.KeyTransitionTimeout = 30 * time.Second
+	})
+	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-wrap", newOvpnTestTun())
+	client := runOvpnTestClient(t, binary, profile.Ovpn, "--reneg-sec", "1", "--tran-window", "30")
+	client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	waitOvpnCondition(t, 30*time.Second, "ten renegotiations", func() bool {
+		return 10 <= bridge.proxy.Stats().Renegotiations
+	})
+	time.Sleep(2 * time.Second)
+	if strings.Contains(client.output(), "Inactivity timeout") || strings.Contains(client.output(), "SIGUSR1") || strings.Contains(client.output(), "TLS Error") {
+		t.Fatalf("the client restarted:\n%s", client.output())
+	}
+	if bridge.proxy.SessionCount() != 1 || bridge.proxy.Stats().Established != 1 {
+		t.Fatalf("stats = %+v", bridge.proxy.Stats())
+	}
+}
+
 // The client renegotiates its keys (hourly by default; every 2 seconds
 // here) and the tunnel goes on through each new key.
 func TestOpenVpnClientRenegotiates(t *testing.T) {

@@ -799,6 +799,11 @@ func (self *OpenVpnProxy) serveTcp(conn net.Conn) {
 	}
 }
 
+// A Tun factory's error when the client's proxy is gone for good: the
+// session ends with AUTH_FAILED instead of waiting on a device that cannot
+// open.
+var ErrOpenVpnClientGone = errors.New("openvpn client's proxy is gone")
+
 var (
 	errOvpnUnknownProfile = errors.New("openvpn profile unknown")
 	errOvpnRateLimited    = errors.New("openvpn new session rate limited")
@@ -1081,6 +1086,13 @@ func (self *ovpnTunnel) currentTun(now time.Time) WgTun {
 
 	go connect.HandleError(func() {
 		tun, err := self.client.Tun()
+		if errors.Is(err, ErrOpenVpnClientGone) {
+			self.lock.Lock()
+			self.opening = false
+			self.lock.Unlock()
+			self.session.end("AUTH_FAILED,this proxy was removed", "client gone")
+			return
+		}
 		self.lock.Lock()
 		self.opening = false
 		if err != nil || tun == nil {
