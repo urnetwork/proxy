@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -168,7 +169,9 @@ func ovpnTestChecksum(b []byte) uint16 {
 	return ^uint16(sum)
 }
 
-// A bridge serving on loopback udp and tcp for one test.
+// A bridge serving on loopback udp and tcp for one test. Its profiles name
+// host, which reaches the loopback: 127.0.0.1, or host.docker.internal from
+// a container.
 type ovpnTestBridge struct {
 	proxy   *OpenVpnProxy
 	udpPort int
@@ -192,22 +195,11 @@ func newOvpnTestBridge(t testing.TB, pki *ovpnTestPki, host string, configure fu
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	proxy := NewOpenVpnProxy(ctx, settings)
-	listenIp := host
-	if host == "localhost" {
-		listenIp = "127.0.0.1"
-	}
-	udpConn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.MustParseAddr(listenIp), 0)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tcpListener, err := net.Listen("tcp4", net.JoinHostPort(listenIp, "0"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	udpConns, tcpListeners := listenOvpnTestLoopback(t)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = proxy.Serve([]*net.UDPConn{udpConn}, []net.Listener{tcpListener})
+		_ = proxy.Serve(udpConns, tcpListeners)
 	}()
 	t.Cleanup(func() {
 		_ = proxy.Close()
@@ -216,8 +208,8 @@ func newOvpnTestBridge(t testing.TB, pki *ovpnTestPki, host string, configure fu
 	})
 	return &ovpnTestBridge{
 		proxy:   proxy,
-		udpPort: udpConn.LocalAddr().(*net.UDPAddr).Port,
-		tcpPort: tcpListener.Addr().(*net.TCPAddr).Port,
+		udpPort: udpConns[0].LocalAddr().(*net.UDPAddr).Port,
+		tcpPort: tcpListeners[0].Addr().(*net.TCPAddr).Port,
 		host:    host,
 	}
 }
@@ -227,6 +219,37 @@ func (self *ovpnTestBridge) port(transport string) int {
 		return self.tcpPort
 	}
 	return self.udpPort
+}
+
+// Listens on udp and tcp on both loopbacks, each protocol on one port number
+// in both families, as a proxy host listens on both.
+func listenOvpnTestLoopback(t testing.TB) ([]*net.UDPConn, []net.Listener) {
+	t.Helper()
+	for range 20 {
+		udp4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		udp6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: udp4.LocalAddr().(*net.UDPAddr).Port})
+		if err != nil {
+			udp4.Close()
+			continue
+		}
+		tcp4, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tcp6, err := net.Listen("tcp6", net.JoinHostPort("::1", fmt.Sprint(tcp4.Addr().(*net.TCPAddr).Port)))
+		if err != nil {
+			udp4.Close()
+			udp6.Close()
+			tcp4.Close()
+			continue
+		}
+		return []*net.UDPConn{udp4, udp6}, []net.Listener{tcp4, tcp6}
+	}
+	t.Fatalf("no port free on both loopbacks")
+	return nil, nil
 }
 
 // Issues a profile and adds it to the bridge with a device of its own.
@@ -657,4 +680,292 @@ func (self ovpnTestVerbose) Enabled() bool    { return true }
 func (self ovpnTestVerbose) Info(args ...any) { self.log.Info(args...) }
 func (self ovpnTestVerbose) Infof(format string, args ...any) {
 	self.log.Infof(format, args...)
+}
+
+// A profile file with one more option line before the inline credentials,
+// for a client that differs from the issued profile.
+func ovpnWithOption(ovpn string, option string) string {
+	return strings.Replace(ovpn, "verb 3\n", "verb 3\n"+option+"\n", 1)
+}
+
+// Clients that differ from the profile we hand out are refused: with
+// AUTH_FAILED and its reason after TLS, or by TLS itself.
+func TestOpenVpnRefusesOtherConfigs(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	for _, c := range []struct {
+		name   string
+		option string
+		want   string
+		label  string
+	}{
+		{"cipher", "data-ciphers AES-128-GCM", "AUTH_FAILED,the data cipher must be AES-256-GCM", "client_options"},
+		{"compression", "allow-compression asym\ncompress lz4-v2", "AUTH_FAILED,compression is not supported", "client_options"},
+		{"tls12", "tls-version-min 1.2\ntls-version-max 1.2", "alert protocol version", "tls"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			before := bridge.proxy.Stats().Refusals[c.label]
+			profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-"+c.name, newOvpnTestTun())
+			client := runOvpnTestClient(t, binary, ovpnWithOption(profile.Ovpn, c.option), "--hand-window", "5")
+			client.waitFor(t, c.want, 20*time.Second)
+			if strings.Contains(client.output(), "Initialization Sequence Completed") {
+				t.Fatalf("a refused client completed:\n%s", client.output())
+			}
+			waitOvpnCondition(t, 10*time.Second, "the refusal count", func() bool {
+				return before < bridge.proxy.Stats().Refusals[c.label]
+			})
+			if bridge.proxy.Stats().Established != 0 {
+				t.Fatalf("a refused client established a session")
+			}
+		})
+	}
+}
+
+// A profile the bridge does not hold, a revoked one included, and a client
+// with tls-crypt instead of tls-crypt-v2, get no answer at all; a certificate
+// of another profile fails the TLS handshake.
+func TestOpenVpnUnknownProfilesGetNoAnswer(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+
+	t.Run("revoked", func(t *testing.T) {
+		profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-revoked", newOvpnTestTun())
+		bridge.proxy.RemoveClients(profile.ProfileId)
+		before := bridge.proxy.Stats().Refusals["unknown_profile"]
+		client := runOvpnTestClient(t, binary, profile.Ovpn, "--hand-window", "3")
+		client.waitFor(t, "TLS key negotiation failed", 20*time.Second)
+		if strings.Contains(client.output(), "Initial packet from") {
+			t.Fatalf("the bridge answered a revoked profile:\n%s", client.output())
+		}
+		if bridge.proxy.Stats().Refusals["unknown_profile"] <= before {
+			t.Fatalf("the revoked profile was not counted")
+		}
+	})
+
+	t.Run("tls-crypt-v1", func(t *testing.T) {
+		profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-v1", newOvpnTestTun())
+		dir := t.TempDir()
+		keyFile := filepath.Join(dir, "tc.key")
+		if out, err := exec.Command(binary, "--genkey", "secret", keyFile).CombinedOutput(); err != nil {
+			t.Fatalf("genkey: %v %s", err, out)
+		}
+		key, err := os.ReadFile(keyFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := strings.Index(profile.Ovpn, "<tls-crypt-v2>")
+		ovpn := profile.Ovpn[:start] + "<tls-crypt>\n" + string(key) + "</tls-crypt>\n"
+		client := runOvpnTestClient(t, binary, ovpn, "--hand-window", "3")
+		client.waitFor(t, "TLS key negotiation failed", 20*time.Second)
+		if strings.Contains(client.output(), "Initial packet from") {
+			t.Fatalf("the bridge answered tls-crypt:\n%s", client.output())
+		}
+	})
+
+	t.Run("another profile's certificate", func(t *testing.T) {
+		a := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-cert-a", newOvpnTestTun())
+		b := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-cert-b", newOvpnTestTun())
+		// a's tls-crypt-v2 key, which names a, with b's certificate
+		start := strings.Index(a.Ovpn, "<cert>")
+		end := strings.Index(a.Ovpn, "<tls-crypt-v2>")
+		ovpn := a.Ovpn[:start] +
+			"<cert>\n" + b.ClientCertPem + "</cert>\n<key>\n" + b.ClientKeyPem + "</key>\n" +
+			a.Ovpn[end:]
+		before := bridge.proxy.Stats().Refusals["tls"]
+		client := runOvpnTestClient(t, binary, ovpn, "--hand-window", "5")
+		client.waitFor(t, "TLS", 20*time.Second)
+		waitOvpnCondition(t, 10*time.Second, "the tls refusal", func() bool {
+			return before < bridge.proxy.Stats().Refusals["tls"]
+		})
+		if bridge.proxy.Stats().Established != 0 {
+			t.Fatalf("a client with another profile's certificate established a session")
+		}
+	})
+}
+
+// Revoking a profile ends its live session with AUTH_FAILED: the client
+// stops instead of retrying.
+func TestOpenVpnRevokeEndsLiveSession(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	for _, transport := range []string{OpenVpnTransportUdp, OpenVpnTransportTcp} {
+		t.Run(transport, func(t *testing.T) {
+			pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+			bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+			tun := newOvpnTestTun()
+			profile := bridge.addProfile(t, pki, transport, "proxy-live", tun)
+			client := runOvpnTestClient(t, binary, profile.Ovpn)
+			client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+			waitOvpnCondition(t, 5*time.Second, "the tunnel's attach", func() bool {
+				_, ok := tun.attached()
+				return ok
+			})
+
+			bridge.proxy.RemoveClients(profile.ProfileId)
+			client.waitFor(t, "AUTH_FAILED,this profile was revoked", 10*time.Second)
+			if !client.waitExit(10 * time.Second) {
+				t.Fatalf("the client did not stop:\n%s", client.output())
+			}
+			// the tunnel left the device at once
+			if _, ok := tun.attached(); ok {
+				t.Fatalf("a revoked session's tunnel is still attached")
+			}
+			waitOvpnCondition(t, 10*time.Second, "the session to close", func() bool {
+				return bridge.proxy.SessionCount() == 0
+			})
+			if bridge.proxy.Stats().Revoked != 1 {
+				t.Fatalf("revoked = %d", bridge.proxy.Stats().Revoked)
+			}
+		})
+	}
+}
+
+// The client renegotiates its keys (hourly by default; every 2 seconds
+// here) and the tunnel goes on through each new key.
+func TestOpenVpnClientRenegotiates(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+		settings.PingInterval = 1 * time.Second
+		settings.PingRestart = 4 * time.Second
+		settings.KeyTransitionTimeout = 2 * time.Second
+	})
+	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-reneg", newOvpnTestTun())
+	client := runOvpnTestClient(t, binary, profile.Ovpn, "--reneg-sec", "2")
+	client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	time.Sleep(9 * time.Second)
+	if strings.Contains(client.output(), "Inactivity timeout") || strings.Contains(client.output(), "SIGUSR1") || strings.Contains(client.output(), "TLS Error") {
+		t.Fatalf("the client restarted:\n%s", client.output())
+	}
+	if renegotiations := bridge.proxy.Stats().Renegotiations; renegotiations < 3 {
+		t.Fatalf("renegotiations = %d:\n%s", renegotiations, client.output())
+	}
+	if bridge.proxy.SessionCount() != 1 || bridge.proxy.Stats().Established != 1 {
+		t.Fatalf("stats = %+v", bridge.proxy.Stats())
+	}
+}
+
+// A proxy holds one tunnel: a second connection of the same proxy replaces
+// the first, which is told to stop rather than come back and flap.
+func TestOpenVpnOneTunnelPerProxy(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	tun := newOvpnTestTun()
+	first := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-shared", tun)
+	second := bridge.addProfile(t, pki, OpenVpnTransportTcp, "proxy-shared", tun)
+
+	firstClient := runOvpnTestClient(t, binary, first.Ovpn)
+	firstClient.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	waitOvpnCondition(t, 5*time.Second, "the first attach", func() bool {
+		_, ok := tun.attached()
+		return ok
+	})
+	firstAddr, _ := tun.attached()
+
+	secondClient := runOvpnTestClient(t, binary, second.Ovpn)
+	secondClient.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	firstClient.waitFor(t, "Halt command was pushed by server", 10*time.Second)
+	if !firstClient.waitExit(10 * time.Second) {
+		t.Fatalf("the replaced client did not stop:\n%s", firstClient.output())
+	}
+	waitOvpnCondition(t, 5*time.Second, "the second attach", func() bool {
+		addr, ok := tun.attached()
+		return ok && addr != firstAddr
+	})
+	// the replaced session's detach did not undo the new attach
+	time.Sleep(500 * time.Millisecond)
+	if addr, ok := tun.attached(); !ok || addr == firstAddr {
+		t.Fatalf("attached = %s %t", addr, ok)
+	}
+	if bridge.proxy.Stats().Replaced != 1 || bridge.proxy.SessionCount() != 1 {
+		t.Fatalf("stats = %+v", bridge.proxy.Stats())
+	}
+}
+
+// The profile can pin the TLS 1.3 suite: the client then offers only it, and
+// the bridge refuses a client that negotiates another.
+func TestOpenVpnPinnedTlsSuite(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{Tls13CipherSuite: "TLS_AES_256_GCM_SHA384"})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+		settings.Tls13CipherSuite = tls.TLS_AES_256_GCM_SHA384
+	})
+	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-pinned", newOvpnTestTun())
+
+	client := runOvpnTestClient(t, binary, profile.Ovpn)
+	client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	if !strings.Contains(client.output(), "TLS_AES_256_GCM_SHA384") {
+		t.Fatalf("the pinned suite was not used:\n%s", client.output())
+	}
+	client.stop()
+
+	// a client that takes the profile's suite line out offers AES-128 first,
+	// which crypto/tls picks
+	other := strings.Replace(profile.Ovpn, "tls-ciphersuites TLS_AES_256_GCM_SHA384\n", "", 1)
+	client = runOvpnTestClient(t, binary, other, "--hand-window", "5")
+	client.waitFor(t, "AUTH_FAILED,the TLS cipher suite must be TLS_AES_256_GCM_SHA384", 20*time.Second)
+	if bridge.proxy.Stats().Refusals["tls_suite"] != 1 {
+		t.Fatalf("refusals = %v", bridge.proxy.Stats().Refusals)
+	}
+}
+
+// Key exchange: with X25519 allowed, a client without ML-KEM still connects;
+// with X25519MLKEM768 alone it cannot. The groups are the owner's choice.
+func TestOpenVpnKeyExchangeGroups(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	for _, c := range []struct {
+		name     string
+		server   []tls.CurveID
+		client   string
+		connects bool
+		group    string
+	}{
+		{"hybrid offered, hybrid or x25519 allowed", []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "", true, "X25519MLKEM768"},
+		{"x25519 offered, hybrid or x25519 allowed", []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "tls-groups X25519", true, "X25519"},
+		{"hybrid offered, hybrid only", []tls.CurveID{tls.X25519MLKEM768}, "", true, "X25519MLKEM768"},
+		{"x25519 offered, hybrid only", []tls.CurveID{tls.X25519MLKEM768}, "tls-groups X25519", false, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+			bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+				settings.CurvePreferences = c.server
+			})
+			profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-groups", newOvpnTestTun())
+			ovpn := profile.Ovpn
+			if c.client != "" {
+				ovpn = ovpnWithOption(ovpn, c.client)
+			}
+			client := runOvpnTestClient(t, binary, ovpn, "--hand-window", "5")
+			if c.connects {
+				client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+				if got := bridge.proxy.Stats().KeyExchanges; got[c.group] != 1 {
+					t.Fatalf("key exchanges = %v", got)
+				}
+				return
+			}
+			client.waitFor(t, "TLS Error", 20*time.Second)
+			if bridge.proxy.Stats().Established != 0 {
+				t.Fatalf("a client without the group connected")
+			}
+		})
+	}
+}
+
+// The bridge serves udp and tcp over ipv6 as over ipv4.
+func TestOpenVpnClientConnectsOverIpv6(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	for _, transport := range []string{OpenVpnTransportUdp, OpenVpnTransportTcp} {
+		t.Run(transport, func(t *testing.T) {
+			pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+			bridge := newOvpnTestBridge(t, pki, "::1", nil)
+			profile := bridge.addProfile(t, pki, transport, "proxy-ipv6", newOvpnTestTun())
+			client := runOvpnTestClient(t, binary, profile.Ovpn)
+			client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+			if !strings.Contains(client.output(), "AF_INET6") {
+				t.Fatalf("the client did not use ipv6:\n%s", client.output())
+			}
+		})
+	}
 }

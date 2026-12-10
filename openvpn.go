@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
@@ -198,14 +199,18 @@ type OpenVpnProxySettings struct {
 
 // Counts of the bridge, cumulative except Sessions.
 type OpenVpnStats struct {
-	Sessions          int
-	Established       uint64
-	Renegotiations    uint64
-	ControlResends    uint64
-	ClientExits       uint64
-	Revoked           uint64
-	Replaced          uint64
-	Refusals          map[string]uint64
+	Sessions       int
+	Established    uint64
+	Renegotiations uint64
+	ControlResends uint64
+	ClientExits    uint64
+	Revoked        uint64
+	Replaced       uint64
+	Refusals       map[string]uint64
+	// TLS handshakes by key exchange group (X25519MLKEM768, X25519) and by
+	// TLS 1.3 suite: what the clients in use can do
+	KeyExchanges      map[string]uint64
+	CipherSuites      map[string]uint64
 	PacketsToClient   uint64
 	PacketsFromClient uint64
 	PacketsToTunnel   uint64
@@ -258,6 +263,10 @@ type OpenVpnProxy struct {
 	packetsFromClient atomic.Uint64
 	packetsToTunnel   atomic.Uint64
 	refusals          map[string]*atomic.Uint64
+
+	handshakeLock sync.Mutex
+	keyExchanges  map[string]uint64
+	cipherSuites  map[string]uint64
 }
 
 type ovpnSourceLimit struct {
@@ -294,6 +303,8 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 		limiter:        rate.NewLimiter(rate.Limit(settings.NewSessionsPerSecond), max(1, settings.NewSessionsBurst)),
 		sourceLimiters: map[netip.Addr]*ovpnSourceLimit{},
 		refusals:       refusals,
+		keyExchanges:   map[string]uint64{},
+		cipherSuites:   map[string]uint64{},
 	}
 	go connect.HandleError(p.runMaintenance, cancel)
 	return p
@@ -539,7 +550,20 @@ func (self *OpenVpnProxy) Stats() OpenVpnStats {
 	for label, count := range self.refusals {
 		stats.Refusals[label] = count.Load()
 	}
+	self.handshakeLock.Lock()
+	stats.KeyExchanges = maps.Clone(self.keyExchanges)
+	stats.CipherSuites = maps.Clone(self.cipherSuites)
+	self.handshakeLock.Unlock()
 	return stats
+}
+
+// Counts a handshake's group and suite. Both come from the bridge's own
+// short lists, so the labels stay bounded.
+func (self *OpenVpnProxy) countHandshake(state tls.ConnectionState) {
+	self.handshakeLock.Lock()
+	defer self.handshakeLock.Unlock()
+	self.keyExchanges[state.CurveID.String()] += 1
+	self.cipherSuites[tls.CipherSuiteName(state.CipherSuite)] += 1
 }
 
 func (self *OpenVpnProxy) countRefusal(label string) {

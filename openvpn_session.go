@@ -705,10 +705,6 @@ func (self *ovpnSession) runKeyState(keyState *ovpnKeyState) {
 	defer keyState.control.Close()
 	err := self.negotiateKey(keyState)
 	if err != nil {
-		var refusal *ovpnRefusal
-		if errors.As(err, &refusal) {
-			self.proxy.countRefusal(refusal.metric)
-		}
 		reason := fmt.Sprintf("key %d: %s", keyState.keyId, err)
 		// the reason names no client and no address
 		if self.proxy.log.V(1).Enabled() {
@@ -747,8 +743,10 @@ func (self *ovpnSession) negotiateKey(keyState *ovpnKeyState) error {
 	}
 	state := tlsConn.ConnectionState()
 	if state.Version != tls.VersionTLS13 {
+		self.proxy.countRefusal("tls_version")
 		return &ovpnRefusal{reason: "TLS 1.3 is required", metric: "tls_version"}
 	}
+	self.proxy.countHandshake(state)
 
 	clientMessage, err := readOvpnKeyMethod(tlsConn)
 	if err != nil {
@@ -835,6 +833,7 @@ func (self *ovpnSession) negotiateKey(keyState *ovpnKeyState) error {
 // Tells the client why it is refused and closes the session once the reason
 // has had time to reach it.
 func (self *ovpnSession) refuse(tlsConn *tls.Conn, refusal *ovpnRefusal) error {
+	self.proxy.countRefusal(refusal.metric)
 	self.lock.Lock()
 	tunnel := self.tunnel
 	self.tunnel = nil
