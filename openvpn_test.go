@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -640,6 +641,12 @@ func TestOpenVpnPeerInfoRefusals(t *testing.T) {
 		{ok + "IV_LZO_STUB=1\nIV_COMP_STUB=1\nIV_COMP_STUBv2=1\n", "V4,dev-type tun,tls-client", false},
 		{ok + "IV_COMP_STUB=1\n", "V4,dev-type tun,comp-lzo,tls-client", true},
 		{ok, "V4,comp-lzo,tls-client", true},
+		// a tap client, and one with fragment
+		{ok, "V4,dev-type tap,link-mtu 1559,tun-mtu 1532,proto UDPv4,tls-client", true},
+		{ok, "V4,dev-type tun,link-mtu 1541,tun-mtu 1500,proto UDPv4,mtu-dynamic,tls-client", true},
+		// the tests' dev null, and a tun client's string as openvpn 2.6 and 3 write it
+		{ok, "V4,dev-type null,link-mtu 1541,tun-mtu 1500,proto UDPv4,tls-client", false},
+		{ok, "V4,dev-type tun,link-mtu 1521,tun-mtu 1500,proto UDPv4,keysize 256,key-method 2,tls-client", false},
 	} {
 		got := parseOvpnPeerInfo(c.peerInfo).refusal(c.options)
 		if (got != "") != c.refused {
@@ -697,17 +704,25 @@ func TestOpenVpnRefusesOtherConfigs(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		option string
-		want   string
-		label  string
+		// after the harness's own arguments, which set dev null
+		args  []string
+		want  string
+		label string
 	}{
-		{"cipher", "data-ciphers AES-128-GCM", "AUTH_FAILED,the data cipher must be AES-256-GCM", "client_options"},
-		{"compression", "allow-compression asym\ncompress lz4-v2", "AUTH_FAILED,compression is not supported", "client_options"},
-		{"tls12", "tls-version-min 1.2\ntls-version-max 1.2", "alert protocol version", "tls"},
+		{"cipher", "data-ciphers AES-128-GCM", nil, "AUTH_FAILED,the data cipher must be AES-256-GCM", "client_options"},
+		{"compression", "allow-compression asym\ncompress lz4-v2", nil, "AUTH_FAILED,compression is not supported", "client_options"},
+		{"tls12", "tls-version-min 1.2\ntls-version-max 1.2", nil, "alert protocol version", "tls"},
+		{"fragment", "fragment 1300", nil, "AUTH_FAILED,fragment is not supported", "client_options"},
+		{"tap", "", []string{"--dev-type", "tap"}, "AUTH_FAILED,dev tap is not supported", "client_options"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := bridge.proxy.Stats().Refusals[c.label]
 			profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-"+c.name, newOvpnTestTun())
-			client := runOvpnTestClient(t, binary, ovpnWithOption(profile.Ovpn, c.option), "--hand-window", "5")
+			ovpn := profile.Ovpn
+			if c.option != "" {
+				ovpn = ovpnWithOption(ovpn, c.option)
+			}
+			client := runOvpnTestClient(t, binary, ovpn, append([]string{"--hand-window", "5"}, c.args...)...)
 			client.waitFor(t, c.want, 20*time.Second)
 			if strings.Contains(client.output(), "Initialization Sequence Completed") {
 				t.Fatalf("a refused client completed:\n%s", client.output())
@@ -898,8 +913,23 @@ func TestOpenVpnClientRenegotiates(t *testing.T) {
 	}
 }
 
+// Every address attached so far, in order.
+func (self *ovpnTestTun) attachedAddrs() []netip.Addr {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return slices.Clone(self.attaches)
+}
+
+// The receive channel attached now, nil for none.
+func (self *ovpnTestTun) attachedReceive() chan []byte {
+	self.lock.Lock()
+	defer self.lock.Unlock()
+	return self.receive
+}
+
 // A proxy holds one tunnel: a second connection of the same proxy replaces
-// the first, which is told to stop rather than come back and flap.
+// the first, which is told to stop rather than come back and flap. Both get
+// the proxy's one tunnel address, so its device holds one peer address.
 func TestOpenVpnOneTunnelPerProxy(t *testing.T) {
 	binary := ovpnClientBinary(t)
 	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
@@ -915,6 +945,7 @@ func TestOpenVpnOneTunnelPerProxy(t *testing.T) {
 		return ok
 	})
 	firstAddr, _ := tun.attached()
+	firstReceive := tun.attachedReceive()
 
 	secondClient := runOvpnTestClient(t, binary, second.Ovpn)
 	secondClient.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
@@ -923,16 +954,92 @@ func TestOpenVpnOneTunnelPerProxy(t *testing.T) {
 		t.Fatalf("the replaced client did not stop:\n%s", firstClient.output())
 	}
 	waitOvpnCondition(t, 5*time.Second, "the second attach", func() bool {
-		addr, ok := tun.attached()
-		return ok && addr != firstAddr
+		receive := tun.attachedReceive()
+		return receive != nil && receive != firstReceive
 	})
 	// the replaced session's detach did not undo the new attach
 	time.Sleep(500 * time.Millisecond)
-	if addr, ok := tun.attached(); !ok || addr == firstAddr {
-		t.Fatalf("attached = %s %t", addr, ok)
+	if receive := tun.attachedReceive(); receive == nil || receive == firstReceive {
+		t.Fatalf("the second session's tunnel is not attached")
+	}
+	if addr, _ := tun.attached(); addr != firstAddr {
+		t.Fatalf("the second session attached %s, the first %s", addr, firstAddr)
+	}
+	ifconfig := "ifconfig " + firstAddr.String() + " 255.255.255.252"
+	if !strings.Contains(firstClient.output(), ifconfig) || !strings.Contains(secondClient.output(), ifconfig) {
+		t.Fatalf("the clients were not both given %s:\n%s\n%s", firstAddr, firstClient.output(), secondClient.output())
 	}
 	if bridge.proxy.Stats().Replaced != 1 || bridge.proxy.SessionCount() != 1 {
 		t.Fatalf("stats = %+v", bridge.proxy.Stats())
+	}
+}
+
+// A removed proxy's sessions end with a reason and its profiles get no
+// answer; another proxy's session goes on.
+func TestOpenVpnRemoveProxiesEndsTheirSessions(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	removedTun, keptTun := newOvpnTestTun(), newOvpnTestTun()
+	removed := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-removed", removedTun)
+	kept := bridge.addProfile(t, pki, OpenVpnTransportTcp, "proxy-kept", keptTun)
+
+	removedClient := runOvpnTestClient(t, binary, removed.Ovpn)
+	keptClient := runOvpnTestClient(t, binary, kept.Ovpn)
+	removedClient.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	keptClient.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+	keys := bridge.proxy.SessionProxyKeys()
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"proxy-kept", "proxy-removed"}) {
+		t.Fatalf("session proxy keys = %v", keys)
+	}
+
+	bridge.proxy.RemoveProxies("proxy-removed")
+	removedClient.waitFor(t, "AUTH_FAILED,this proxy was removed", 10*time.Second)
+	if !removedClient.waitExit(10 * time.Second) {
+		t.Fatalf("the removed proxy's client did not stop:\n%s", removedClient.output())
+	}
+	if _, ok := removedTun.attached(); ok {
+		t.Fatalf("a removed proxy's tunnel is still attached")
+	}
+	waitOvpnCondition(t, 10*time.Second, "one session left", func() bool {
+		return bridge.proxy.SessionCount() == 1
+	})
+	if keys := bridge.proxy.SessionProxyKeys(); !slices.Equal(keys, []string{"proxy-kept"}) {
+		t.Fatalf("session proxy keys = %v", keys)
+	}
+	if bridge.proxy.ClientCount() != 1 {
+		t.Fatalf("clients = %d", bridge.proxy.ClientCount())
+	}
+	// its profile is unknown now
+	before := bridge.proxy.Stats().Refusals["unknown_profile"]
+	again := runOvpnTestClient(t, binary, removed.Ovpn, "--hand-window", "3")
+	again.waitFor(t, "TLS key negotiation failed", 20*time.Second)
+	if bridge.proxy.Stats().Refusals["unknown_profile"] <= before {
+		t.Fatalf("the removed proxy's profile was answered")
+	}
+	select {
+	case <-keptClient.exited:
+		t.Fatalf("the other proxy's client stopped:\n%s", keptClient.output())
+	default:
+	}
+	if strings.Contains(keptClient.output(), "AUTH_FAILED") {
+		t.Fatalf("the other proxy's client was refused:\n%s", keptClient.output())
+	}
+}
+
+// A proxy's tunnel address is a /30 of 10/8 off the common subnets, and never
+// in 10.0.0.0/24, which holds the privacy NAT's reserved list.
+func TestOpenVpnTunnelAddrs(t *testing.T) {
+	for range 100_000 {
+		addr, gateway := newOvpnTunnelAddrs()
+		b := addr.As4()
+		if b[0] != 10 || (b[1] == 0 && b[2] == 0) || ovpnCommonSubnet(b) {
+			t.Fatalf("drew %s", addr)
+		}
+		if b[3]&0x03 != 2 || gateway.Next() != addr {
+			t.Fatalf("drew %s with gateway %s", addr, gateway)
+		}
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -99,9 +100,9 @@ func (self *OpenVpnClient) live(now time.Time) bool {
 
 func DefaultOpenVpnProxySettings() *OpenVpnProxySettings {
 	return &OpenVpnProxySettings{
-		// X25519MLKEM768 first; X25519 for a client without ML-KEM. Which
-		// to lock is the owner's call (see the proxy README notes in
-		// openvpn_profile.go).
+		// X25519MLKEM768 first, and X25519 from a client without it: the
+		// owner's choice (2026-12-10). Stats().KeyExchanges counts each
+		// handshake by group (the server's urnetwork_proxy_openvpn_key_exchanges).
 		CurvePreferences:            []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
 		HandshakeTimeout:            60 * time.Second,
 		ControlRetransmitTimeout:    1 * time.Second,
@@ -244,6 +245,8 @@ type OpenVpnProxy struct {
 	// one, and an old session's detach must not undo a new one's attach
 	attachLock sync.Mutex
 	attached   map[string]*ovpnTunnel
+	// each proxy's tunnel address (proxyTunnelAddrs), under attachLock
+	tunnelAddrs map[string]ovpnTunnelAddrs
 
 	limiter    *rate.Limiter
 	sourceLock sync.Mutex
@@ -303,6 +306,7 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 		sessions:       map[*ovpnSession]struct{}{},
 		proxySessions:  map[string]*ovpnSession{},
 		attached:       map[string]*ovpnTunnel{},
+		tunnelAddrs:    map[string]ovpnTunnelAddrs{},
 		limiter:        rate.NewLimiter(rate.Limit(settings.NewSessionsPerSecond), max(1, settings.NewSessionsBurst)),
 		sourceLimiters: map[any]*ovpnSourceLimit{},
 		seenResets:     map[ovpnSessionId]time.Time{},
@@ -483,6 +487,7 @@ func (self *OpenVpnProxy) SyncClients(clients []*OpenVpnClient, syncStartTime ti
 
 func (self *OpenVpnProxy) removeClients(addedBefore *time.Time, profileIds ...OpenVpnProfileId) {
 	var ended []*ovpnSession
+	proxyKeys := map[string]bool{}
 	func() {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
@@ -490,18 +495,65 @@ func (self *OpenVpnProxy) removeClients(addedBefore *time.Time, profileIds ...Op
 			if addedBefore != nil && !self.clientAddTimes[profileId].Before(*addedBefore) {
 				continue
 			}
-			if _, ok := self.clients[profileId]; !ok {
+			client, ok := self.clients[profileId]
+			if !ok {
 				continue
 			}
+			proxyKeys[client.ProxyKey] = true
 			delete(self.clients, profileId)
 			delete(self.clientAddTimes, profileId)
 			ended = append(ended, self.sessionsOfWithLock(profileId)...)
 		}
 	}()
+	self.forgetTunnelAddrs(proxyKeys)
 	for _, session := range ended {
 		self.revoked.Add(1)
 		session.end("AUTH_FAILED,this profile was revoked", "revoked")
 	}
+}
+
+// Removes every client of the proxies, for proxies that no longer exist:
+// their new sessions get no answer, and their sessions end with AUTH_FAILED,
+// so a client stops instead of retrying. Returns the number of sessions
+// ended.
+func (self *OpenVpnProxy) RemoveProxies(proxyKeys ...string) int {
+	removed := map[string]bool{}
+	for _, proxyKey := range proxyKeys {
+		removed[proxyKey] = true
+	}
+	var ended []*ovpnSession
+	func() {
+		self.stateLock.Lock()
+		defer self.stateLock.Unlock()
+		for profileId, client := range self.clients {
+			if removed[client.ProxyKey] {
+				delete(self.clients, profileId)
+				delete(self.clientAddTimes, profileId)
+			}
+		}
+		for session := range self.sessions {
+			if removed[session.client.ProxyKey] {
+				ended = append(ended, session)
+			}
+		}
+	}()
+	self.forgetTunnelAddrs(removed)
+	for _, session := range ended {
+		self.revoked.Add(1)
+		session.end("AUTH_FAILED,this proxy was removed", "proxy removed")
+	}
+	return len(ended)
+}
+
+// The proxies with a session, established or in its handshake.
+func (self *OpenVpnProxy) SessionProxyKeys() []string {
+	self.stateLock.RLock()
+	defer self.stateLock.RUnlock()
+	proxyKeys := map[string]bool{}
+	for session := range self.sessions {
+		proxyKeys[session.client.ProxyKey] = true
+	}
+	return slices.Collect(maps.Keys(proxyKeys))
 }
 
 func (self *OpenVpnProxy) sessionsOfWithLock(profileId OpenVpnProfileId) []*ovpnSession {
@@ -1077,9 +1129,15 @@ type ovpnTunnel struct {
 	closed     bool
 }
 
-// Draws a session's tunnel address: a random /30 in 10/8, away from the
-// subnets home and office networks use most. It is not stable, and it does not
-// reach a provider: the device rewrites the source.
+// Draws a proxy's tunnel address: a random /30 in 10/8, away from the subnets
+// home and office networks use most. It does not reach a provider: the
+// device's NAT rewrites the source before any packet leaves the host.
+//
+// 10.0.0.0/24 must stay out of the draw (ovpnCommonSubnet). The privacy NAT
+// (connect tunnel_nat.go, landing before this bridge) sends every connection
+// from its reserved list, 10.0.0.2 to 10.0.0.9, and refuses to map a tun or
+// peer address of that list; a hosted device asked to map one cancels itself
+// (server proxy_device_tunnel_nat.go mapPeerTunnelNatAddressWithLock).
 func newOvpnTunnelAddrs() (addr netip.Addr, gateway netip.Addr) {
 	for {
 		var b [4]byte
@@ -1096,7 +1154,7 @@ func newOvpnTunnelAddrs() (addr netip.Addr, gateway netip.Addr) {
 }
 
 // The /24s of 10/8 that home routers, virtual machines and OpenVPN itself use
-// by default.
+// by default. 10.0.0.0/24 also holds the privacy NAT's reserved list.
 func ovpnCommonSubnet(b [4]byte) bool {
 	switch [2]byte{b[1], b[2]} {
 	case [2]byte{0, 0}, [2]byte{0, 1}, [2]byte{0, 2}, [2]byte{1, 1}, [2]byte{1, 10},
@@ -1107,8 +1165,48 @@ func ovpnCommonSubnet(b [4]byte) bool {
 	return false
 }
 
+// A proxy's tunnel address and gateway, drawn at its first session and kept
+// while the bridge holds a client of the proxy. Every session of the proxy
+// gets the same address, so its device holds one peer address however often
+// the client reconnects: the privacy NAT maps each address a device attaches
+// and keeps the mapping until the device closes.
+type ovpnTunnelAddrs struct {
+	addr    netip.Addr
+	gateway netip.Addr
+}
+
+func (self *OpenVpnProxy) proxyTunnelAddrs(proxyKey string) ovpnTunnelAddrs {
+	self.attachLock.Lock()
+	defer self.attachLock.Unlock()
+	addrs, ok := self.tunnelAddrs[proxyKey]
+	if !ok {
+		addrs.addr, addrs.gateway = newOvpnTunnelAddrs()
+		self.tunnelAddrs[proxyKey] = addrs
+	}
+	return addrs
+}
+
+// Forgets the tunnel addresses of proxies the bridge holds no client of. A
+// session still ending keeps the address in its tunnel.
+func (self *OpenVpnProxy) forgetTunnelAddrs(proxyKeys map[string]bool) {
+	if len(proxyKeys) == 0 {
+		return
+	}
+	self.stateLock.RLock()
+	for _, client := range self.clients {
+		delete(proxyKeys, client.ProxyKey)
+	}
+	self.stateLock.RUnlock()
+	self.attachLock.Lock()
+	defer self.attachLock.Unlock()
+	for proxyKey := range proxyKeys {
+		delete(self.tunnelAddrs, proxyKey)
+	}
+}
+
 func (self *OpenVpnProxy) openTunnel(session *ovpnSession) (*ovpnTunnel, error) {
-	addr, gateway := newOvpnTunnelAddrs()
+	addrs := self.proxyTunnelAddrs(session.client.ProxyKey)
+	addr, gateway := addrs.addr, addrs.gateway
 	tunnel := &ovpnTunnel{
 		proxy:      self,
 		session:    session,

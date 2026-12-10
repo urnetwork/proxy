@@ -471,6 +471,16 @@ func (self *ovpnPeerInfo) refusal(options string) string {
 	if strings.Contains(options, ",comp-lzo") {
 		return "compression is not supported: use the profile as it was issued"
 	}
+	// `dev tap` sends ethernet frames, which the tunnel does not carry
+	// (options.c writes ",dev-type tap"); `fragment` frames each packet with a
+	// header of its own (",mtu-dynamic"). A client that names no dev type, and
+	// the tests' `dev null`, send IP and pass.
+	if strings.Contains(options, ",dev-type tap") {
+		return "dev tap is not supported: use the profile as it was issued (dev tun)"
+	}
+	if strings.Contains(options, ",mtu-dynamic") {
+		return "fragment is not supported: use the profile as it was issued"
+	}
 	return ""
 }
 

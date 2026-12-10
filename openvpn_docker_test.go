@@ -12,13 +12,19 @@ import (
 
 // A real openvpn client in a linux container, with a tun device, routes and
 // traffic, takes the profile exactly as issued. Needs docker; run with
-// OPENVPN_DOCKER_TEST=1. The image is OPENVPN_DOCKER_IMAGE, by default one
-// built from alpine:3.23 with `apk add openvpn iputils-ping` (openvpn 2.6.23,
-// OpenSSL 3.5):
+// OPENVPN_DOCKER_TEST=1. The images are OPENVPN_DOCKER_IMAGE, a comma
+// separated list, by default one built from alpine:3.23 with
+// `apk add openvpn iputils-ping` (openvpn 2.6.23, OpenSSL 3.5):
 //
 //	printf 'FROM alpine:3.23\nRUN apk add --no-cache openvpn iputils-ping\n' |
 //	    docker build -t urnetwork-openvpn-test:alpine-3.23 -
-func ovpnDockerImage(t *testing.T) (docker string, image string) {
+//
+// and, for a 2.6 on OpenSSL 3.0, without the post-quantum group, Debian 12's
+// current package (openvpn 2.6.14-0+deb12u3, OpenSSL 3.0.22):
+//
+//	printf 'FROM debian:12\nRUN apt-get update && apt-get install -y --no-install-recommends openvpn iputils-ping iproute2\n' |
+//	    docker build -t urnetwork-openvpn-test:debian-12 -
+func ovpnDockerImages(t *testing.T) (docker string, images []string) {
 	t.Helper()
 	if os.Getenv("OPENVPN_DOCKER_TEST") == "" {
 		t.Skip("set OPENVPN_DOCKER_TEST=1 to run openvpn in a linux container")
@@ -27,11 +33,15 @@ func ovpnDockerImage(t *testing.T) (docker string, image string) {
 	if err != nil {
 		t.Skip("no docker")
 	}
-	image = os.Getenv("OPENVPN_DOCKER_IMAGE")
-	if image == "" {
-		image = "urnetwork-openvpn-test:alpine-3.23"
+	for _, image := range strings.Split(os.Getenv("OPENVPN_DOCKER_IMAGE"), ",") {
+		if image = strings.TrimSpace(image); image != "" {
+			images = append(images, image)
+		}
 	}
-	return docker, image
+	if len(images) == 0 {
+		images = []string{"urnetwork-openvpn-test:alpine-3.23"}
+	}
+	return docker, images
 }
 
 // Connects in the container, reports the tunnel's address, routes and mtu,
@@ -115,66 +125,72 @@ func ovpnDockerLine(output string, prefix string) string {
 }
 
 func TestOpenVpnLinuxClientTraffic(t *testing.T) {
-	docker, image := ovpnDockerImage(t)
-	for _, transport := range []string{OpenVpnTransportUdp, OpenVpnTransportTcp} {
-		t.Run(transport, func(t *testing.T) {
-			pki := newOvpnTestPki(t, OpenVpnProfileTls{})
-			bridge := newOvpnTestBridge(t, pki, ovpnDockerHost, nil)
-			tun := newOvpnTestTun()
-			profile := bridge.addProfile(t, pki, transport, "proxy-linux", tun)
-			output := runOvpnDockerClient(t, docker, image, profile.Ovpn)
-
-			if !strings.Contains(output, "PING_OK") {
-				t.Fatalf("no echo through the tunnel:\n%s", output)
-			}
-			attached := tun.attaches
-			if len(attached) == 0 {
-				t.Fatalf("the tunnel never attached:\n%s", output)
-			}
-			// the client's tun has the address the device was attached with:
-			// the address its source NAT rewrites
-			tunAddr := ovpnDockerLine(output, "TUN_ADDR")
-			if tunAddr != attached[0].String()+"/30" {
-				t.Fatalf("tun0 is %q, the device attached %s:\n%s", tunAddr, attached[0], output)
-			}
-			if mtu := ovpnDockerLine(output, "TUN_MTU"); mtu != "1280" {
-				t.Fatalf("tun0 mtu %q:\n%s", mtu, output)
-			}
-			for _, route := range []string{"ROUTE 0.0.0.0/1 via", "ROUTE 128.0.0.0/1 via"} {
-				if !strings.Contains(output, route) {
-					t.Fatalf("no %q route:\n%s", route, output)
-				}
-			}
-			// every packet the device got came from the tunnel's address and
-			// went to the address pinged
-			packets := tun.sentPackets()
-			echoes := 0
-			for _, packet := range packets {
-				if len(packet) < 20 || packet[0]>>4 != 4 {
-					t.Fatalf("a non IPv4 packet reached the device")
-				}
-				if netip.AddrFrom4([4]byte(packet[12:16])) != attached[0] {
-					t.Fatalf("a packet from %s reached the device", netip.AddrFrom4([4]byte(packet[12:16])))
-				}
-				if packet[9] == 1 && netip.AddrFrom4([4]byte(packet[16:20])) == netip.MustParseAddr("203.0.113.7") {
-					echoes += 1
-				}
-			}
-			if echoes < 3 {
-				t.Fatalf("%d echo requests reached the device", echoes)
-			}
-			for _, unwanted := range []string{"AUTH_FAILED", "TLS Error", "Options error"} {
-				if strings.Contains(output, unwanted) {
-					t.Fatalf("the client logged %q:\n%s", unwanted, output)
-				}
-			}
-			waitOvpnCondition(t, 10*time.Second, "the session to close", func() bool {
-				return bridge.proxy.SessionCount() == 0
+	docker, images := ovpnDockerImages(t)
+	for _, image := range images {
+		for _, transport := range []string{OpenVpnTransportUdp, OpenVpnTransportTcp} {
+			t.Run(image+"/"+transport, func(t *testing.T) {
+				testOpenVpnLinuxClientTraffic(t, docker, image, transport)
 			})
-			t.Logf("key exchanges %v, suites %v", bridge.proxy.Stats().KeyExchanges, bridge.proxy.Stats().CipherSuites)
-			if os.Getenv("OPENVPN_TEST_SHOW") != "" {
-				t.Logf("client:\n%s", output)
-			}
-		})
+		}
+	}
+}
+
+func testOpenVpnLinuxClientTraffic(t *testing.T, docker string, image string, transport string) {
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, ovpnDockerHost, nil)
+	tun := newOvpnTestTun()
+	profile := bridge.addProfile(t, pki, transport, "proxy-linux", tun)
+	output := runOvpnDockerClient(t, docker, image, profile.Ovpn)
+
+	if !strings.Contains(output, "PING_OK") {
+		t.Fatalf("no echo through the tunnel:\n%s", output)
+	}
+	attached := tun.attachedAddrs()
+	if len(attached) == 0 {
+		t.Fatalf("the tunnel never attached:\n%s", output)
+	}
+	// the client's tun has the address the device was attached with:
+	// the address its source NAT rewrites
+	tunAddr := ovpnDockerLine(output, "TUN_ADDR")
+	if tunAddr != attached[0].String()+"/30" {
+		t.Fatalf("tun0 is %q, the device attached %s:\n%s", tunAddr, attached[0], output)
+	}
+	if mtu := ovpnDockerLine(output, "TUN_MTU"); mtu != "1280" {
+		t.Fatalf("tun0 mtu %q:\n%s", mtu, output)
+	}
+	for _, route := range []string{"ROUTE 0.0.0.0/1 via", "ROUTE 128.0.0.0/1 via"} {
+		if !strings.Contains(output, route) {
+			t.Fatalf("no %q route:\n%s", route, output)
+		}
+	}
+	// every packet the device got came from the tunnel's address and
+	// went to the address pinged
+	packets := tun.sentPackets()
+	echoes := 0
+	for _, packet := range packets {
+		if len(packet) < 20 || packet[0]>>4 != 4 {
+			t.Fatalf("a non IPv4 packet reached the device")
+		}
+		if netip.AddrFrom4([4]byte(packet[12:16])) != attached[0] {
+			t.Fatalf("a packet from %s reached the device", netip.AddrFrom4([4]byte(packet[12:16])))
+		}
+		if packet[9] == 1 && netip.AddrFrom4([4]byte(packet[16:20])) == netip.MustParseAddr("203.0.113.7") {
+			echoes += 1
+		}
+	}
+	if echoes < 3 {
+		t.Fatalf("%d echo requests reached the device", echoes)
+	}
+	for _, unwanted := range []string{"AUTH_FAILED", "TLS Error", "Options error"} {
+		if strings.Contains(output, unwanted) {
+			t.Fatalf("the client logged %q:\n%s", unwanted, output)
+		}
+	}
+	waitOvpnCondition(t, 10*time.Second, "the session to close", func() bool {
+		return bridge.proxy.SessionCount() == 0
+	})
+	t.Logf("key exchanges %v, suites %v", bridge.proxy.Stats().KeyExchanges, bridge.proxy.Stats().CipherSuites)
+	if os.Getenv("OPENVPN_TEST_SHOW") != "" {
+		t.Logf("client:\n%s", output)
 	}
 }
