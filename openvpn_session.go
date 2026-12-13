@@ -527,6 +527,8 @@ type ovpnSession struct {
 	tunnel             *ovpnTunnel
 	lastPrimaryKeyTime time.Time
 
+	// A replacement can give a live session's profile its first expiry.
+	profileExpiry    atomic.Pointer[time.Time]
 	dataKeys         atomic.Pointer[ovpnDataKeys]
 	lastReceiveNanos atomic.Int64
 	lastSendNanos    atomic.Int64
@@ -852,7 +854,7 @@ func (self *ovpnSession) refuse(tlsConn *tls.Conn, refusal *ovpnRefusal) error {
 	self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
 	self.lock.Unlock()
 	if tunnel != nil {
-		self.proxy.releaseTunnel(self, tunnel)
+		self.proxy.releaseTunnel(tunnel)
 	}
 	_, _ = tlsConn.Write(ovpnControlString("AUTH_FAILED," + refusal.reason))
 	<-self.ctx.Done()
@@ -884,6 +886,24 @@ func (self *ovpnSession) currentPushReply() string {
 	return self.pushReply
 }
 
+// Claims this proxy while the session is locked against shutdown. A profile
+// can disappear during the handshake before its end notification arrives.
+func (self *ovpnSession) claimProxyWithLock() (*ovpnSession, bool) {
+	if self.closed || self.ending {
+		return nil, false
+	}
+	p := self.proxy
+	p.stateLock.Lock()
+	defer p.stateLock.Unlock()
+	current := p.clientWithLock(self.profileId, self.client.Transport, time.Now())
+	if current == nil || current.CertificateSha256 != self.client.CertificateSha256 || current.ProxyKey != self.client.ProxyKey {
+		return nil, false
+	}
+	previous := p.proxySessions[current.ProxyKey]
+	p.proxySessions[current.ProxyKey] = self
+	return previous, true
+}
+
 // Opens the session's tunnel with its first data key and returns the push
 // reply that tells the client its address and settings.
 func (self *ovpnSession) establish(peerInfo *ovpnPeerInfo, dataKey *ovpnDataKey) (string, error) {
@@ -893,9 +913,10 @@ func (self *ovpnSession) establish(peerInfo *ovpnPeerInfo, dataKey *ovpnDataKey)
 	}
 	pushReply := ovpnPushReply(self.proxy.settings, tunnel, self.peerId, peerInfo)
 	self.lock.Lock()
-	if self.closed || self.ending {
+	replaced, ok := self.claimProxyWithLock()
+	if !ok {
 		self.lock.Unlock()
-		self.proxy.releaseTunnel(self, tunnel)
+		self.proxy.releaseTunnel(tunnel)
 		return "", errOvpnSessionClosed
 	}
 	self.peerInfo = peerInfo
@@ -903,9 +924,10 @@ func (self *ovpnSession) establish(peerInfo *ovpnPeerInfo, dataKey *ovpnDataKey)
 	self.tunnel = tunnel
 	self.established = true
 	self.lastPrimaryKeyTime = dataKey.created
-	self.lock.Unlock()
 	self.dataKeys.Store(&ovpnDataKeys{primary: dataKey})
-	self.proxy.sessionEstablished(self)
+	self.lock.Unlock()
+	self.proxy.sessionEstablished(self, replaced)
+	tunnel.currentTun(time.Now(), nil)
 	return pushReply, nil
 }
 
@@ -1006,6 +1028,10 @@ func (self *ovpnSession) tick(now time.Time) {
 			self.flushWithLock(now)
 			return
 		}
+		if expiry := self.profileExpiry.Load(); expiry != nil && !expiry.IsZero() && !now.Before(*expiry) {
+			endMessage, endReason = "AUTH_FAILED,this profile was replaced and has expired", "expired"
+			return
+		}
 		lastReceive := time.Unix(0, self.lastReceiveNanos.Load())
 		if settings.ReceiveTimeout < now.Sub(lastReceive) {
 			self.closeWithLock("receive timeout")
@@ -1077,7 +1103,7 @@ func (self *ovpnSession) end(message string, reason string) {
 	self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
 	self.lock.Unlock()
 	if tunnel != nil {
-		self.proxy.releaseTunnel(self, tunnel)
+		self.proxy.releaseTunnel(tunnel)
 	}
 	_, _ = tlsConn.Write(ovpnControlString(message))
 }

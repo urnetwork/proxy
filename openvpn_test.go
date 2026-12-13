@@ -264,6 +264,7 @@ func (self *ovpnTestBridge) addProfile(t testing.TB, pki *ovpnTestPki, transport
 	}
 	self.proxy.AddClients(&OpenVpnClient{
 		ProfileId:         profileId,
+		Transport:         transport,
 		CertificateSha256: profile.CertificateSha256,
 		ProxyKey:          proxyKey,
 		Tun: func() (WgTun, error) {
@@ -850,6 +851,7 @@ func TestOpenVpnClientGoneEndsSession(t *testing.T) {
 	}
 	bridge.proxy.AddClients(&OpenVpnClient{
 		ProfileId:         profileId,
+		Transport:         OpenVpnTransportUdp,
 		CertificateSha256: profile.CertificateSha256,
 		ProxyKey:          "proxy-gone",
 		Tun: func() (WgTun, error) {
