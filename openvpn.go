@@ -83,6 +83,8 @@ func parseOpenVpnProfileMetadata(metadata []byte) (profileId OpenVpnProfileId, o
 // One profile the bridge accepts.
 type OpenVpnClient struct {
 	ProfileId OpenVpnProfileId
+	// the transport selected when the profile was issued (udp or tcp)
+	Transport string
 	// the SHA-256 of the profile's client certificate (DER)
 	CertificateSha256 [32]byte
 	// the proxy whose device the profile's tunnel uses. The profiles of one
@@ -244,7 +246,7 @@ type OpenVpnProxy struct {
 	// serializes the attachments of tunnels to their devices: a device takes
 	// one, and an old session's detach must not undo a new one's attach
 	attachLock sync.Mutex
-	attached   map[string]*ovpnTunnel
+	attached   map[string]ovpnTunnelAttachment
 	// each proxy's tunnel address (proxyTunnelAddrs), under attachLock
 	tunnelAddrs map[string]ovpnTunnelAddrs
 
@@ -257,6 +259,8 @@ type OpenVpnProxy struct {
 
 	listenerLock sync.Mutex
 	closers      []io.Closer
+	ready        chan struct{}
+	readyOnce    sync.Once
 	closeOnce    sync.Once
 
 	established       atomic.Uint64
@@ -297,6 +301,7 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 	p := &OpenVpnProxy{
 		ctx:            cancelCtx,
 		cancel:         cancel,
+		ready:          make(chan struct{}),
 		settings:       settings,
 		log:            log,
 		clients:        map[OpenVpnProfileId]*OpenVpnClient{},
@@ -305,7 +310,7 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 		peerSessions:   map[uint32]*ovpnSession{},
 		sessions:       map[*ovpnSession]struct{}{},
 		proxySessions:  map[string]*ovpnSession{},
-		attached:       map[string]*ovpnTunnel{},
+		attached:       map[string]ovpnTunnelAttachment{},
 		tunnelAddrs:    map[string]ovpnTunnelAddrs{},
 		limiter:        rate.NewLimiter(rate.Limit(settings.NewSessionsPerSecond), max(1, settings.NewSessionsBurst)),
 		sourceLimiters: map[any]*ovpnSourceLimit{},
@@ -316,6 +321,16 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 	}
 	go connect.HandleError(p.runMaintenance, cancel)
 	return p
+}
+
+// Closes once both transports have bound their listeners.
+func (self *OpenVpnProxy) Ready() <-chan struct{} {
+	return self.ready
+}
+
+// The lifetime of the bridge, including failure to bind or loss of a listener.
+func (self *OpenVpnProxy) Ctx() context.Context {
+	return self.ctx
 }
 
 // Listens on the port for udp and tcp, on ipv4 and, when ipv6 is set, ipv6,
@@ -371,6 +386,7 @@ func (self *OpenVpnProxy) Serve(udpConns []*net.UDPConn, tcpListeners []net.List
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer self.cancel()
 			connect.HandleError(func() { self.serveUdp(conn) }, self.cancel)
 		}()
 	}
@@ -378,10 +394,18 @@ func (self *OpenVpnProxy) Serve(udpConns []*net.UDPConn, tcpListeners []net.List
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer self.cancel()
 			connect.HandleError(func() { self.acceptTcp(listener) }, self.cancel)
 		}()
 	}
+	if len(udpConns) > 0 && len(tcpListeners) > 0 && self.ctx.Err() == nil {
+		self.readyOnce.Do(func() { close(self.ready) })
+	}
 	<-self.ctx.Done()
+	// A socket can end service before the host drains. Finish existing
+	// sessions now, including UDP tunnels without a connection reader.
+	_ = self.Close()
+	// Close may already have run before Serve registered these sockets.
 	self.closeListeners()
 	wg.Wait()
 	return nil
@@ -449,8 +473,14 @@ func (self *OpenVpnProxy) AddClients(clients ...*OpenVpnClient) {
 		self.stateLock.Lock()
 		defer self.stateLock.Unlock()
 		for _, client := range clients {
-			if previous, ok := self.clients[client.ProfileId]; ok && previous.CertificateSha256 != client.CertificateSha256 {
-				ended = append(ended, self.sessionsOfWithLock(client.ProfileId)...)
+			if previous := self.clients[client.ProfileId]; previous != nil {
+				if previous.CertificateSha256 != client.CertificateSha256 || previous.Transport != client.Transport {
+					ended = append(ended, self.sessionsOfWithLock(client.ProfileId)...)
+				} else if !previous.ExpireTime.Equal(client.ExpireTime) {
+					for _, session := range self.sessionsOfWithLock(client.ProfileId) {
+						session.profileExpiry.Store(&client.ExpireTime)
+					}
+				}
 			}
 			self.clients[client.ProfileId] = client
 			self.clientAddTimes[client.ProfileId] = now
@@ -566,12 +596,10 @@ func (self *OpenVpnProxy) sessionsOfWithLock(profileId OpenVpnProfileId) []*ovpn
 	return sessions
 }
 
-// The client of a profile, when it may connect now.
-func (self *OpenVpnProxy) client(profileId OpenVpnProfileId, now time.Time) *OpenVpnClient {
-	self.stateLock.RLock()
-	defer self.stateLock.RUnlock()
+// Selects the live client for this listener while the profile map is locked.
+func (self *OpenVpnProxy) clientWithLock(profileId OpenVpnProfileId, transport string, now time.Time) *OpenVpnClient {
 	client := self.clients[profileId]
-	if client == nil || !client.live(now) {
+	if client == nil || client.Transport != transport || !client.live(now) {
 		return nil
 	}
 	return client
@@ -711,10 +739,6 @@ func (self *OpenVpnProxy) runMaintenance() {
 		}
 		now := time.Now()
 		for _, session := range self.sessionList() {
-			if !session.client.live(now) {
-				session.end("AUTH_FAILED,this profile was replaced and has expired", "expired")
-				continue
-			}
 			// one session's fault ends that session, not the bridge
 			connect.HandleError(func() { session.tick(now) }, func(err error) {
 				session.close("maintenance panic")
@@ -945,7 +969,13 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 		self.countRefusal("unknown_profile")
 		return nil, errOvpnUnknownProfile
 	}
-	client := self.client(profileId, now)
+	profileTransport := OpenVpnTransportUdp
+	if transport.isTcp() {
+		profileTransport = OpenVpnTransportTcp
+	}
+	self.stateLock.RLock()
+	client := self.clientWithLock(profileId, profileTransport, now)
+	self.stateLock.RUnlock()
 	if client == nil {
 		self.countRefusal("unknown_profile")
 		return nil, errOvpnUnknownProfile
@@ -1006,6 +1036,16 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
+	// A refresh can finish while the initial packet is being verified. Adopt
+	// its current deadline, or decline the session if the profile changed.
+	current := self.clientWithLock(profileId, profileTransport, time.Now())
+	if current == nil || current.CertificateSha256 != client.CertificateSha256 {
+		cancel()
+		self.countRefusal("unknown_profile")
+		return nil, errOvpnUnknownProfile
+	}
+	session.client = current
+	session.profileExpiry.Store(&current.ExpireTime)
 	if self.settings.MaxSessions <= len(self.sessions) {
 		cancel()
 		self.countRefusal("max_sessions")
@@ -1038,17 +1078,10 @@ func (self *ovpnSession) isClosed() bool {
 	return self.closed
 }
 
-// A session made its first key: it is now its proxy's tunnel, and the one
-// before it of the same proxy, if any, is told to stop.
-func (self *OpenVpnProxy) sessionEstablished(session *ovpnSession) {
+// Ends the previous owner and reports the new session after its tunnel and
+// ownership have been published together.
+func (self *OpenVpnProxy) sessionEstablished(session *ovpnSession, replaced *ovpnSession) {
 	self.established.Add(1)
-	var replaced *ovpnSession
-	func() {
-		self.stateLock.Lock()
-		defer self.stateLock.Unlock()
-		replaced = self.proxySessions[session.client.ProxyKey]
-		self.proxySessions[session.client.ProxyKey] = session
-	}()
 	if replaced != nil && replaced != session {
 		self.replaced.Add(1)
 		replaced.end("HALT,another connection of this proxy replaced this one", "replaced")
@@ -1060,7 +1093,7 @@ func (self *OpenVpnProxy) sessionEstablished(session *ovpnSession) {
 
 func (self *OpenVpnProxy) sessionClosed(session *ovpnSession, tunnel *ovpnTunnel, reason string) {
 	if tunnel != nil {
-		self.releaseTunnel(session, tunnel)
+		self.releaseTunnel(tunnel)
 	}
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
@@ -1218,66 +1251,52 @@ func (self *OpenVpnProxy) openTunnel(session *ovpnSession) (*ovpnTunnel, error) 
 		done:       make(chan struct{}),
 	}
 	go connect.HandleError(tunnel.run)
-	// open the device now, so it is ready by the client's first packet
-	go connect.HandleError(func() { tunnel.currentTun(time.Now()) })
 	return tunnel, nil
 }
 
-// The device for the next packet: the attached one while it is active, else
-// a new open, at most one at a time and not sooner than TunRetryTimeout after a
-// failed one. nil while none is ready.
-func (self *ovpnTunnel) currentTun(now time.Time) WgTun {
+// Returns the attached device, or queues the borrowed packet while it opens.
+// A nil packet warms the device. Publication and queueing share one lock so
+// a packet cannot arrive after the opener has taken its pending batch.
+func (self *ovpnTunnel) currentTun(now time.Time, packet []byte) WgTun {
 	self.lock.Lock()
+	defer self.lock.Unlock()
 	if self.closed {
-		self.lock.Unlock()
 		return nil
 	}
 	if self.tun != nil && self.tun.Active() {
-		tun := self.tun
-		self.lock.Unlock()
-		return tun
+		return self.tun
 	}
-	if self.opening || now.Before(self.retryAfter) {
-		self.lock.Unlock()
-		return nil
+	if packet != nil && len(self.pending) < self.proxy.settings.PendingPacketCount {
+		self.pending = append(self.pending, connect.MessagePoolCopy(packet))
 	}
-	self.opening = true
-	self.lock.Unlock()
+	if !self.opening && !now.Before(self.retryAfter) {
+		self.opening = true
+		go connect.HandleError(self.openDevice)
+	}
+	return nil
+}
 
-	go connect.HandleError(func() {
-		tun, err := self.client.Tun()
-		if errors.Is(err, ErrOpenVpnClientGone) {
-			self.lock.Lock()
-			self.opening = false
-			self.lock.Unlock()
-			self.session.end("AUTH_FAILED,this proxy was removed", "client gone")
-			return
-		}
+// One cold open. The device is published only after its receive address is
+// installed, and only if this session still owns the tunnel.
+func (self *ovpnTunnel) openDevice() {
+	tun, err := self.client.Tun()
+	if err != nil || tun == nil {
 		self.lock.Lock()
 		self.opening = false
-		if err != nil || tun == nil {
-			self.retryAfter = time.Now().Add(self.proxy.settings.TunRetryTimeout)
-			self.lock.Unlock()
-			return
-		}
-		if self.closed {
-			self.lock.Unlock()
-			return
-		}
-		self.tun = tun
-		pending := self.pending
-		self.pending = nil
+		self.retryAfter = time.Now().Add(self.proxy.settings.TunRetryTimeout)
 		self.lock.Unlock()
-		tun.UpdateActivity()
-		self.proxy.attach(self, tun)
-		for _, packet := range pending {
-			if tun.Send(packet) {
-				self.proxy.packetsToTunnel.Add(1)
-			}
-			connect.MessagePoolReturn(packet)
+		if errors.Is(err, ErrOpenVpnClientGone) {
+			self.session.end("AUTH_FAILED,this proxy was removed", "client gone")
 		}
-	})
-	return nil
+		return
+	}
+	tun.UpdateActivity()
+	for _, packet := range self.proxy.attach(self, tun) {
+		if tun.Send(packet) {
+			self.proxy.packetsToTunnel.Add(1)
+		}
+		connect.MessagePoolReturn(packet)
+	}
 }
 
 // A packet from the client. Only IPv4 from the session's own address goes
@@ -1289,17 +1308,7 @@ func (self *ovpnTunnel) fromClient(packet []byte) {
 	if source := netip.AddrFrom4([4]byte(packet[12:16])); source != self.addr {
 		return
 	}
-	now := time.Now()
-	tun := self.currentTun(now)
-	if tun == nil {
-		self.lock.Lock()
-		if !self.closed && len(self.pending) < self.proxy.settings.PendingPacketCount {
-			self.pending = append(self.pending, connect.MessagePoolCopy(packet))
-		}
-		self.lock.Unlock()
-		return
-	}
-	if tun.Send(packet) {
+	if tun := self.currentTun(time.Now(), packet); tun != nil && tun.Send(packet) {
 		self.proxy.packetsToTunnel.Add(1)
 	}
 }
@@ -1320,69 +1329,74 @@ func (self *ovpnTunnel) run() {
 	}
 }
 
-func (self *ovpnTunnel) close() {
-	self.lock.Lock()
-	if self.closed {
-		self.lock.Unlock()
+// The exact device and tunnel whose receive address is installed.
+type ovpnTunnelAttachment struct {
+	tunnel *ovpnTunnel
+	tun    WgTun
+}
+
+// Serializes device attachment with release. A slow open may outlive its
+// session. Only the current session of this proxy can publish the result.
+func (self *OpenVpnProxy) attach(tunnel *ovpnTunnel, tun WgTun) [][]byte {
+	self.attachLock.Lock()
+	defer self.attachLock.Unlock()
+	key := tunnel.client.ProxyKey
+	self.stateLock.RLock()
+	current := self.proxySessions[key]
+	self.stateLock.RUnlock()
+	tunnel.lock.Lock()
+	closed := tunnel.closed
+	tunnel.lock.Unlock()
+	if closed || current != tunnel.session {
+		return nil
+	}
+	if previous := self.attached[key]; previous.tun != nil && previous.tun != tun {
+		setWgTunReceive(previous.tun, previous.tunnel.addr, nil)
+	}
+	setWgTunReceive(tun, tunnel.addr, tunnel.receive)
+	self.attached[key] = ovpnTunnelAttachment{tunnel: tunnel, tun: tun}
+
+	tunnel.lock.Lock()
+	defer tunnel.lock.Unlock()
+	tunnel.opening = false
+	tunnel.tun = tun
+	pending := tunnel.pending
+	tunnel.pending = nil
+	return pending
+}
+
+// Closes the tunnel in the same ordering as attachments and removes its
+// receive address if it still owns the device.
+func (self *OpenVpnProxy) releaseTunnel(tunnel *ovpnTunnel) {
+	self.attachLock.Lock()
+	defer self.attachLock.Unlock()
+	tunnel.lock.Lock()
+	if tunnel.closed {
+		tunnel.lock.Unlock()
 		return
 	}
-	self.closed = true
-	pending := self.pending
-	self.pending = nil
-	self.lock.Unlock()
+	tunnel.closed = true
+	pending := tunnel.pending
+	tunnel.pending = nil
+	tunnel.lock.Unlock()
+
+	key := tunnel.client.ProxyKey
+	if previous := self.attached[key]; previous.tunnel == tunnel {
+		delete(self.attached, key)
+		setWgTunReceive(previous.tun, tunnel.addr, nil)
+	}
 	for _, packet := range pending {
 		connect.MessagePoolReturn(packet)
 	}
-	close(self.done)
-	// the device holds the channel until the detach; what it delivered is
-	// returned to the pool
+	close(tunnel.done)
 	for {
 		select {
-		case packet := <-self.receive:
+		case packet := <-tunnel.receive:
 			connect.MessagePoolReturn(packet)
 		default:
 			return
 		}
 	}
-}
-
-// Attaches the tunnel to its device, in place of any tunnel of its proxy
-// before it.
-func (self *OpenVpnProxy) attach(tunnel *ovpnTunnel, tun WgTun) {
-	self.attachLock.Lock()
-	defer self.attachLock.Unlock()
-	tunnel.lock.Lock()
-	closed := tunnel.closed
-	tunnel.lock.Unlock()
-	if closed {
-		return
-	}
-	key := tunnel.client.ProxyKey
-	if previous := self.attached[key]; previous != nil && previous != tunnel && previous.tun != nil && previous.tun != tun {
-		setWgTunReceive(previous.tun, previous.addr, nil)
-	}
-	self.attached[key] = tunnel
-	setWgTunReceive(tun, tunnel.addr, tunnel.receive)
-}
-
-// Detaches a closing session's tunnel, unless a newer tunnel of its proxy
-// holds the device, and closes it.
-func (self *OpenVpnProxy) releaseTunnel(session *ovpnSession, tunnel *ovpnTunnel) {
-	func() {
-		self.attachLock.Lock()
-		defer self.attachLock.Unlock()
-		key := tunnel.client.ProxyKey
-		if self.attached[key] == tunnel {
-			delete(self.attached, key)
-			tunnel.lock.Lock()
-			tun := tunnel.tun
-			tunnel.lock.Unlock()
-			if tun != nil {
-				setWgTunReceive(tun, tunnel.addr, nil)
-			}
-		}
-	}()
-	tunnel.close()
 }
 
 // A udp client: the bridge's socket and the client's address, which floats.
