@@ -100,7 +100,7 @@ The proxy server:
 
 ## Requirements
 
-- Go 1.27.4
+- Go 1.27.5
 - Network connectivity to VPN servers
 - Valid VPN authentication credentials
 
