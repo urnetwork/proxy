@@ -40,6 +40,9 @@ for d in `find . -iname '*_test.go' | xargs -n 1 dirname | sort | uniq | paste -
         popd
     # fi
 done
+
+# the linux tests that change iptables, in a disposable container (test-netns.sh)
+"$proxy_dir/test-netns.sh" || exit $?
 # stdbuf -i0 -o0 -e0 
 
 # to turn on logging e.g.
