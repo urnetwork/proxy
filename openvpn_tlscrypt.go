@@ -153,6 +153,10 @@ func (self *ovpnTlsCryptKeys) unwrap(packet []byte) (ovpnTlsCryptHeader, []byte,
 		clear(cleartext)
 		return h, nil, errOvpnTlsCryptAuth
 	}
+	if h.packetId == 0 {
+		clear(cleartext)
+		return h, nil, errOvpnPacketIdZero
+	}
 	return h, cleartext, nil
 }
 

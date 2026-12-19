@@ -86,6 +86,8 @@ const (
 var (
 	errOvpnShortPacket = errors.New("openvpn packet too short")
 	errOvpnTooManyAcks = errors.New("openvpn packet has too many acks")
+	// OpenVPN numbers a key's packets from 1 and refuses id 0
+	errOvpnPacketIdZero = errors.New("openvpn packet id is 0")
 )
 
 // The cleartext of a control packet, which tls-crypt carries encrypted: the

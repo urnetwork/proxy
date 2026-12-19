@@ -201,12 +201,16 @@ func (self *ovpnDataKey) seal(dst []byte, peerId uint32, plaintext []byte) ([]by
 }
 
 // Opens one data packet in place and returns its plaintext, which aliases
-// packet.
+// packet. As in OpenVPN, a packet with id 0 or without a payload is refused
+// even when it authenticates, and takes no place in the replay window.
 func (self *ovpnDataKey) open(packet []byte) ([]byte, error) {
-	if len(packet) < ovpnDataOverhead {
+	if len(packet) <= ovpnDataOverhead {
 		return nil, errOvpnShortPacket
 	}
 	packetId := binary.BigEndian.Uint32(packet[4:8])
+	if packetId == 0 {
+		return nil, errOvpnPacketIdZero
+	}
 	var tag [ovpnAeadTagSize]byte
 	copy(tag[:], packet[8:8+ovpnAeadTagSize])
 	ciphertextSize := len(packet) - ovpnDataOverhead
@@ -970,7 +974,6 @@ func (self *ovpnSession) receiveData(packet []byte, now time.Time) error {
 	self.proxy.packetsFromClient.Add(1)
 	self.lastReceiveNanos.Store(now.UnixNano())
 	switch {
-	case len(plaintext) == 0:
 	case bytes.Equal(plaintext, ovpnPingMessage):
 	case len(plaintext) == len(ovpnOccMagic)+1 && bytes.Equal(plaintext[:len(ovpnOccMagic)], ovpnOccMagic):
 		if plaintext[len(ovpnOccMagic)] == ovpnOccExit {

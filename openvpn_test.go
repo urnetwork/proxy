@@ -1135,6 +1135,11 @@ func TestOpenVpnClientConnectsOverIpv6(t *testing.T) {
 // builds it: the reset packet, wrapped, with the WKc appended.
 func ovpnTestReset(t testing.TB, profile *OpenVpnIssuedProfile, sessionId ovpnSessionId) []byte {
 	t.Helper()
+	return ovpnTestResetWithPacketId(t, profile, sessionId, 0x0f000001)
+}
+
+func ovpnTestResetWithPacketId(t testing.TB, profile *OpenVpnIssuedProfile, sessionId ovpnSessionId, packetId uint32) []byte {
+	t.Helper()
 	kc, wkc, err := ParseOpenVpnTlsCryptV2ClientKeyPem([]byte(profile.TlsCryptV2KeyPem))
 	if err != nil {
 		t.Fatal(err)
@@ -1146,7 +1151,7 @@ func ovpnTestReset(t testing.TB, profile *OpenVpnIssuedProfile, sessionId ovpnSe
 	packet := keys.wrap(ovpnTlsCryptHeader{
 		header:    ovpnHeader(ovpnOpHardResetClientV3, 0),
 		sessionId: sessionId,
-		packetId:  0x0f000001,
+		packetId:  packetId,
 		netTime:   uint32(time.Now().Unix()),
 	}, appendOvpnControlMessage(nil, &ovpnControlMessage{hasMessageId: true, messageId: 0}))
 	return append(packet, wkc...)
