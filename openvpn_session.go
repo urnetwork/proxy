@@ -201,12 +201,16 @@ func (self *ovpnDataKey) seal(dst []byte, peerId uint32, plaintext []byte) ([]by
 }
 
 // Opens one data packet in place and returns its plaintext, which aliases
-// packet.
+// packet. As in OpenVPN, a packet with id 0 or without a payload is refused
+// even when it authenticates, and takes no place in the replay window.
 func (self *ovpnDataKey) open(packet []byte) ([]byte, error) {
-	if len(packet) < ovpnDataOverhead {
+	if len(packet) <= ovpnDataOverhead {
 		return nil, errOvpnShortPacket
 	}
 	packetId := binary.BigEndian.Uint32(packet[4:8])
+	if packetId == 0 {
+		return nil, errOvpnPacketIdZero
+	}
 	var tag [ovpnAeadTagSize]byte
 	copy(tag[:], packet[8:8+ovpnAeadTagSize])
 	ciphertextSize := len(packet) - ovpnDataOverhead
@@ -515,6 +519,10 @@ type ovpnSession struct {
 	keyStates       map[byte]*ovpnKeyState
 	latestKeyId     byte
 	closed          bool
+	// the message of an end that came while the latest key of the
+	// established session was in its handshake, held until that key is done
+	// or refused (end)
+	endMessage string
 	// set when the session is ending: it carries no more traffic, and
 	// closes at closeAfter, once its last control message had time to be
 	// acked
@@ -843,21 +851,37 @@ func (self *ovpnSession) negotiateKey(keyState *ovpnKeyState) error {
 }
 
 // Tells the client why it is refused and closes the session once the reason
-// has had time to reach it.
+// has had time to reach it. A session that ended during this handshake (a
+// renegotiation, end) tells the client the end's message instead, keeps the
+// end's reason, and counts no refusal.
 func (self *ovpnSession) refuse(tlsConn *tls.Conn, refusal *ovpnRefusal) error {
-	self.proxy.countRefusal(refusal.metric)
 	self.lock.Lock()
+	message := self.endMessage
+	self.endMessage = ""
+	held := message != ""
+	if !held {
+		message = "AUTH_FAILED," + refusal.reason
+	}
+	if !self.ending {
+		self.endReason = refusal.metric
+	}
+	reason := self.endReason
 	tunnel := self.tunnel
 	self.tunnel = nil
 	self.ending = true
-	self.endReason = refusal.metric
 	self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
 	self.lock.Unlock()
+	if !held {
+		self.proxy.countRefusal(refusal.metric)
+	}
 	if tunnel != nil {
 		self.proxy.releaseTunnel(tunnel)
 	}
-	_, _ = tlsConn.Write(ovpnControlString("AUTH_FAILED," + refusal.reason))
+	_, _ = tlsConn.Write(ovpnControlString(message))
 	<-self.ctx.Done()
+	if held {
+		return fmt.Errorf("ended during the handshake: %s", reason)
+	}
 	return refusal
 }
 
@@ -867,11 +891,24 @@ func (self *ovpnKeyState) isDone() bool {
 	return self.done
 }
 
+// Marks the key done. The message of an end held while this key was the
+// latest one in its handshake goes to the client now, on this key, and the
+// session lingers from here.
 func (self *ovpnKeyState) setDone(tlsConn *tls.Conn) {
-	self.session.lock.Lock()
-	defer self.session.lock.Unlock()
+	session := self.session
+	session.lock.Lock()
 	self.done = true
 	self.tls = tlsConn
+	var message string
+	if !session.closed && session.endMessage != "" && self.keyId == session.latestKeyId {
+		message = session.endMessage
+		session.endMessage = ""
+		session.closeAfter = time.Now().Add(session.proxy.settings.EndLinger)
+	}
+	session.lock.Unlock()
+	if message != "" {
+		_, _ = tlsConn.Write(ovpnControlString(message))
+	}
 }
 
 func (self *ovpnSession) currentKeyId() byte {
@@ -970,7 +1007,6 @@ func (self *ovpnSession) receiveData(packet []byte, now time.Time) error {
 	self.proxy.packetsFromClient.Add(1)
 	self.lastReceiveNanos.Store(now.UnixNano())
 	switch {
-	case len(plaintext) == 0:
 	case bytes.Equal(plaintext, ovpnPingMessage):
 	case len(plaintext) == len(ovpnOccMagic)+1 && bytes.Equal(plaintext[:len(ovpnOccMagic)], ovpnOccMagic):
 		if plaintext[len(ovpnOccMagic)] == ovpnOccExit {
@@ -1077,21 +1113,26 @@ func (self *ovpnSession) tick(now time.Time) {
 	}
 }
 
-// Ends the session. Its tunnel is released at once. With a message (RESTART,
-// HALT) and an established key, the message goes to the client and the session
-// lingers for EndLinger so the message is resent until acked; otherwise it
-// closes now.
+// Ends the session. Its tunnel is released at once. A message (RESTART, HALT,
+// AUTH_FAILED) goes to the client on the latest key's TLS session, and the
+// session lingers for EndLinger so the message is resent until acked. In an
+// established session whose latest key is still in its handshake (key 0
+// between establish and the end of its key method exchange, where an end from
+// the tunnel's first open lands, or a renegotiation) the message is held:
+// setDone sends it once the key is done, refuse sends it in place of its own
+// reason, and if the handshake fails the session closes as it would have, at
+// the latest when the handshake would time out. Without a message or a latest
+// key, and before establish, the session closes now: an expiry or a removal
+// does not keep a first handshake going. The first end's message and reason
+// stand.
 func (self *ovpnSession) end(message string, reason string) {
 	self.lock.Lock()
 	if self.closed || self.ending {
 		self.lock.Unlock()
 		return
 	}
-	var tlsConn *tls.Conn
-	if keyState := self.keyStates[self.latestKeyId]; keyState != nil && keyState.done {
-		tlsConn = keyState.tls
-	}
-	if message == "" || tlsConn == nil {
+	keyState := self.keyStates[self.latestKeyId]
+	if message == "" || keyState == nil || !(keyState.done || self.established) {
 		self.closeWithLock(reason)
 		self.lock.Unlock()
 		return
@@ -1100,12 +1141,21 @@ func (self *ovpnSession) end(message string, reason string) {
 	self.tunnel = nil
 	self.ending = true
 	self.endReason = reason
-	self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
+	var tlsConn *tls.Conn
+	if keyState.done {
+		tlsConn = keyState.tls
+		self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
+	} else {
+		self.endMessage = message
+		self.closeAfter = keyState.created.Add(self.proxy.settings.HandshakeTimeout)
+	}
 	self.lock.Unlock()
 	if tunnel != nil {
 		self.proxy.releaseTunnel(tunnel)
 	}
-	_, _ = tlsConn.Write(ovpnControlString(message))
+	if tlsConn != nil {
+		_, _ = tlsConn.Write(ovpnControlString(message))
+	}
 }
 
 func (self *ovpnSession) close(reason string) {
@@ -1119,6 +1169,7 @@ func (self *ovpnSession) closeWithLock(reason string) {
 		return
 	}
 	self.closed = true
+	self.endMessage = ""
 	for _, keyState := range self.keyStates {
 		keyState.control.Close()
 	}
