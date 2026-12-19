@@ -49,16 +49,17 @@ import (
 //
 // Every key here was made for a test and protects nothing.
 
-// Where the bridge is known to differ from openvpn 2.6.19, which refuses both.
-// Each holds what the bridge does today: a change that makes it refuse as
-// openvpn does sets the constant to false. The test named after each pins it.
+// Where the bridge differed from openvpn 2.6.19, which refuses both, until
+// fix/openvpn-packet-id-1219 made it refuse them too. Each holds what the
+// bridge does, and the test named after each pins it; a change that makes the
+// bridge take one again sets its constant to true.
 const (
 	// an authentic data or control packet with packet id 0
-	// (TestOpenVpnPacketIdZeroDiffersFromOpenVpn)
-	ovpnBridgeTakesPacketIdZero = true
+	// (TestOpenVpnPacketIdZeroMatchesOpenVpn)
+	ovpnBridgeTakesPacketIdZero = false
 	// an authentic data packet with nothing in it
-	// (TestOpenVpnEmptyDataPayloadDiffersFromOpenVpn)
-	ovpnBridgeTakesEmptyDataPayload = true
+	// (TestOpenVpnEmptyDataPayloadMatchesOpenVpn)
+	ovpnBridgeTakesEmptyDataPayload = false
 )
 
 // ---- the reference composition ----
@@ -91,7 +92,7 @@ func ovpnReferenceWrap(key []byte, header []byte, cleartext []byte) []byte {
 	return bytes.Join([][]byte{header, tag, ovpnReferenceCtr(key, tag, cleartext)}, nil)
 }
 
-// Unwraps as openvpn does, but for the known difference of packet id 0.
+// Unwraps as openvpn does, and as the bridge does with packet id 0.
 func ovpnReferenceUnwrap(key []byte, packet []byte) ([]byte, bool) {
 	if len(packet) < 17+32 {
 		return nil, false
@@ -163,7 +164,8 @@ func ovpnReferenceSealData(key []byte, keyId byte, peerId uint32, packetId uint3
 	return bytes.Join([][]byte{ad, tag, ciphertext}, nil)
 }
 
-// Opens a data packet as openvpn does, but for the two known differences.
+// Opens a data packet as openvpn does, and as the bridge does with packet id 0
+// and an empty payload.
 func ovpnReferenceOpenData(key []byte, packet []byte) ([]byte, bool) {
 	if len(packet) < 4+4+16 {
 		return nil, false
@@ -804,7 +806,7 @@ func TestOpenVpnTlsCryptMatchesReference(t *testing.T) {
 			size = r.IntN(80)
 		}
 		cleartext := r.bytes(size)
-		// packet id 0, a known difference, and the ids at the ends
+		// packet id 0, which openvpn refuses, and the ids at the ends
 		packetId := r.Uint32()
 		if r.IntN(4) == 0 {
 			packetId = []uint32{0, 1, math.MaxUint32}[r.IntN(3)]
@@ -1143,10 +1145,10 @@ func TestOpenVpnReplayWindowMatchesWireGuard(t *testing.T) {
 	}
 }
 
-// ---- known differences ----
+// ---- where the bridge differed ----
 
 // A session of the bridge whose tls-crypt and data channel keys are all zeros,
-// which is what the packets of the known differences are made with.
+// which is what the packets of the tests below are made with.
 func newOvpnParityZeroKeySession(t testing.TB) *ovpnSession {
 	t.Helper()
 	tlsCrypt, _ := newOvpnParityKeys(t, make([]byte, 256))
@@ -1160,13 +1162,13 @@ func newOvpnParityZeroKeySession(t testing.TB) *ovpnSession {
 	return session
 }
 
-// Known difference. Packet ids start at 1. openvpn 2.6.19 refuses an authentic
-// packet with id 0 on both channels: "AEAD Decrypt error: bad packet ID (may
-// be a replay): [ #0 ]" and "tls-crypt unwrap error: bad packet ID (may be a
-// replay): [ #0 / time = ... ]". The bridge takes it, once. Only a peer that
-// holds the session's keys can make such a packet, and neither the bridge nor
-// openvpn sends one.
-func TestOpenVpnPacketIdZeroDiffersFromOpenVpn(t *testing.T) {
+// Packet ids start at 1. openvpn 2.6.19 refuses an authentic packet with id 0
+// on both channels: "AEAD Decrypt error: bad packet ID (may be a replay): [ #0
+// ]" and "tls-crypt unwrap error: bad packet ID (may be a replay): [ #0 / time
+// = ... ]". So does the bridge, which took one once before
+// fix/openvpn-packet-id-1219. Only a peer that holds the session's keys can
+// make such a packet, and neither the bridge nor openvpn sends one.
+func TestOpenVpnPacketIdZeroMatchesOpenVpn(t *testing.T) {
 	zeroKey := make([]byte, 128)
 	session := newOvpnParityZeroKeySession(t)
 
@@ -1206,12 +1208,12 @@ func TestOpenVpnPacketIdZeroDiffersFromOpenVpn(t *testing.T) {
 	}
 }
 
-// Known difference. openvpn 2.6.19 refuses an authentic data packet with
-// nothing in it: "AEAD Decrypt error: missing payload". The bridge takes it,
-// hands nothing to the tunnel, and counts it as a packet from the client, so
-// it keeps the session alive as a ping does. Only a peer that holds the
-// session's keys can make one, and the bridge sends none.
-func TestOpenVpnEmptyDataPayloadDiffersFromOpenVpn(t *testing.T) {
+// openvpn 2.6.19 refuses an authentic data packet with nothing in it: "AEAD
+// Decrypt error: missing payload". So does the bridge, and counts nothing.
+// Before fix/openvpn-packet-id-1219 it took one and counted it as a packet
+// from the client, which kept the session alive as a ping does. Only a peer
+// that holds the session's keys can make one, and the bridge sends none.
+func TestOpenVpnEmptyDataPayloadMatchesOpenVpn(t *testing.T) {
 	zeroKey := make([]byte, 128)
 	session := newOvpnParityZeroKeySession(t)
 	empty := mustHex(t, "4800000100000001d00576a739a7c770283c323b4f386c71")
