@@ -202,8 +202,9 @@ func newOvpnTestBridge(t testing.TB, pki *ovpnTestPki, host string, configure fu
 		defer close(done)
 		_ = proxy.Serve(udpConns, tcpListeners)
 	}()
+	// the bridge logs to t, so none of its goroutines may outlive the test
 	t.Cleanup(func() {
-		_ = proxy.Close()
+		_ = proxy.CloseAndWait()
 		cancel()
 		<-done
 	})

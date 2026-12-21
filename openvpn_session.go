@@ -600,7 +600,7 @@ func (self *ovpnSession) receiveControl(packet []byte, now time.Time) error {
 			keyState.reliable.queue(ovpnOpSoftResetV1, nil)
 			self.latestKeyId = keyId
 			self.proxy.renegotiations.Add(1)
-			go self.runKeyState(keyState)
+			self.proxy.workers.Go(func() { self.runKeyState(keyState) })
 		}
 	case ovpnOpControlV1, ovpnOpAckV1, ovpnOpControlWkcV1:
 		if keyState == nil {
@@ -749,12 +749,12 @@ func (self *ovpnSession) negotiateKey(keyState *ovpnKeyState) error {
 	settings := self.proxy.settings
 	ctx, cancel := context.WithTimeout(self.ctx, settings.HandshakeTimeout)
 	defer cancel()
-	go func() {
+	self.proxy.workers.Go(func() {
 		<-ctx.Done()
 		if !keyState.isDone() {
 			keyState.control.Close()
 		}
-	}()
+	})
 
 	tlsConn := tls.Server(keyState.control, self.proxy.tlsConfig(self))
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
@@ -1176,7 +1176,7 @@ func (self *ovpnSession) closeWithLock(reason string) {
 	tunnel := self.tunnel
 	self.tunnel = nil
 	self.cancel()
-	go self.proxy.sessionClosed(self, tunnel, reason)
+	self.proxy.workers.Go(func() { self.proxy.sessionClosed(self, tunnel, reason) })
 }
 
 // Reads client key method 2 messages (OpenVPN ssl.c key_method_2_read).

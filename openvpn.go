@@ -277,6 +277,9 @@ type OpenVpnProxy struct {
 	handshakeLock sync.Mutex
 	keyExchanges  map[string]uint64
 	cipherSuites  map[string]uint64
+
+	// every goroutine the bridge starts, which CloseAndWait joins
+	workers goroutineGroup
 }
 
 type ovpnSourceLimit struct {
@@ -319,7 +322,7 @@ func NewOpenVpnProxy(ctx context.Context, settings *OpenVpnProxySettings) *OpenV
 		keyExchanges:   map[string]uint64{},
 		cipherSuites:   map[string]uint64{},
 	}
-	go connect.HandleError(p.runMaintenance, cancel)
+	p.workers.Go(func() { connect.HandleError(p.runMaintenance, cancel) })
 	return p
 }
 
@@ -384,19 +387,19 @@ func (self *OpenVpnProxy) Serve(udpConns []*net.UDPConn, tcpListeners []net.List
 	var wg sync.WaitGroup
 	for _, conn := range udpConns {
 		wg.Add(1)
-		go func() {
+		self.workers.Go(func() {
 			defer wg.Done()
 			defer self.cancel()
 			connect.HandleError(func() { self.serveUdp(conn) }, self.cancel)
-		}()
+		})
 	}
 	for _, listener := range tcpListeners {
 		wg.Add(1)
-		go func() {
+		self.workers.Go(func() {
 			defer wg.Done()
 			defer self.cancel()
 			connect.HandleError(func() { self.acceptTcp(listener) }, self.cancel)
-		}()
+		})
 	}
 	if len(udpConns) > 0 && len(tcpListeners) > 0 && self.ctx.Err() == nil {
 		self.readyOnce.Do(func() { close(self.ready) })
@@ -422,6 +425,7 @@ func (self *OpenVpnProxy) closeListeners() {
 
 // Tells every client to reconnect and closes the bridge: at a deploy the
 // clients come back to the new instance at once, as a WireGuard handoff does.
+// Its goroutines may still be ending when it returns; CloseAndWait joins them.
 func (self *OpenVpnProxy) Close() error {
 	self.closeOnce.Do(func() {
 		sessions := self.sessionList()
@@ -440,11 +444,27 @@ func (self *OpenVpnProxy) Close() error {
 		}
 		self.cancel()
 		self.closeListeners()
-		for _, session := range sessions {
+		// Also the sessions made while the others flushed: an established
+		// key reads its control channel until its session closes, whatever
+		// the context. A session made from here on has a canceled context,
+		// so its handshake fails and it closes itself.
+		for _, session := range self.sessionList() {
 			session.close("shutdown")
 		}
 	})
 	return nil
+}
+
+// Closes the bridge as Close does, then waits for every goroutine the bridge
+// started to end: its maintenance, Serve's socket loops and connections, and
+// each session's key states, tunnel, device opens and close. A host whose
+// logger or callbacks must not be called after its close joins the bridge
+// this way. Never call it from the bridge's own callbacks (SessionEstablished,
+// AuthorizeClient, a client's Tun factory): they run on goroutines it joins.
+func (self *OpenVpnProxy) CloseAndWait() error {
+	err := self.Close()
+	self.workers.Wait()
+	return err
 }
 
 func (self *OpenVpnProxy) anyUnacked(sessions []*ovpnSession) bool {
@@ -844,7 +864,7 @@ func (self *OpenVpnProxy) float(session *ovpnSession, transport *ovpnUdpTranspor
 	}
 	if other := self.udpSessions[addr]; other != nil && other != session {
 		// another session held the address; the authenticated client wins
-		go other.close("address taken")
+		self.workers.Go(func() { other.close("address taken") })
 	}
 	self.udpSessions[addr] = session
 	transport.addr.Store(&addr)
@@ -859,7 +879,7 @@ func (self *OpenVpnProxy) acceptTcp(listener net.Listener) {
 			}
 			continue
 		}
-		go connect.HandleError(func() { self.serveTcp(conn) })
+		self.workers.Go(func() { connect.HandleError(func() { self.serveTcp(conn) }) })
 	}
 }
 
@@ -870,7 +890,7 @@ func (self *OpenVpnProxy) serveTcp(conn net.Conn) {
 		return
 	}
 	remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-	transport := newOvpnTcpTransport(self.ctx, conn, remote, self.settings.TcpWriteQueueSize)
+	transport := newOvpnTcpTransport(self.ctx, &self.workers, conn, remote, self.settings.TcpWriteQueueSize)
 	defer transport.close()
 
 	// the first packet must come within the handshake time
@@ -1066,7 +1086,9 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 
 // Starts a new session's first key and sends the server's reset.
 func (self *ovpnSession) start() {
-	go connect.HandleError(func() { self.runKeyState(self.keyStates[0]) }, func(err error) { self.close("panic") })
+	self.proxy.workers.Go(func() {
+		connect.HandleError(func() { self.runKeyState(self.keyStates[0]) }, func(err error) { self.close("panic") })
+	})
 	self.lock.Lock()
 	self.flushWithLock(time.Now())
 	self.lock.Unlock()
@@ -1250,7 +1272,7 @@ func (self *OpenVpnProxy) openTunnel(session *ovpnSession) (*ovpnTunnel, error) 
 		receive:    make(chan []byte, self.settings.ReceiveSequenceSize),
 		done:       make(chan struct{}),
 	}
-	go connect.HandleError(tunnel.run)
+	self.workers.Go(func() { connect.HandleError(tunnel.run) })
 	return tunnel, nil
 }
 
@@ -1271,7 +1293,7 @@ func (self *ovpnTunnel) currentTun(now time.Time, packet []byte) WgTun {
 	}
 	if !self.opening && !now.Before(self.retryAfter) {
 		self.opening = true
-		go connect.HandleError(self.openDevice)
+		self.proxy.workers.Go(func() { connect.HandleError(self.openDevice) })
 	}
 	return nil
 }
@@ -1431,29 +1453,31 @@ type ovpnTcpTransport struct {
 	closeOnce sync.Once
 }
 
-func newOvpnTcpTransport(ctx context.Context, conn net.Conn, addr netip.AddrPort, queueSize int) *ovpnTcpTransport {
+func newOvpnTcpTransport(ctx context.Context, workers *goroutineGroup, conn net.Conn, addr netip.AddrPort, queueSize int) *ovpnTcpTransport {
 	t := &ovpnTcpTransport{
 		conn:  conn,
 		addr:  addr,
 		queue: make(chan []byte, queueSize),
 		done:  make(chan struct{}),
 	}
-	go connect.HandleError(func() {
-		defer conn.Close()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.done:
-				return
-			case frame := <-t.queue:
-				_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if _, err := conn.Write(frame); err != nil {
-					t.close()
+	workers.Go(func() {
+		connect.HandleError(func() {
+			defer conn.Close()
+			for {
+				select {
+				case <-ctx.Done():
 					return
+				case <-t.done:
+					return
+				case frame := <-t.queue:
+					_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+					if _, err := conn.Write(frame); err != nil {
+						t.close()
+						return
+					}
 				}
 			}
-		}
+		})
 	})
 	return t
 }
