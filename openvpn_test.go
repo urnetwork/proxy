@@ -1072,45 +1072,195 @@ func TestOpenVpnPinnedTlsSuite(t *testing.T) {
 	}
 }
 
-// Key exchange: with X25519 allowed, a client without ML-KEM still connects;
-// with X25519MLKEM768 alone it cannot. The groups are the owner's choice.
+// The bridge's key exchange groups (the owner's choice): with X25519 allowed,
+// a client without ML-KEM still connects; with X25519MLKEM768 alone it cannot.
+// The client is crypto/tls over the reference control channel, which offers
+// exactly the groups it is given on every host. The real openvpn client
+// offers X25519MLKEM768 only when its TLS library has it, so it runs the same
+// cases in TestOpenVpnClientKeyExchangeClassical and, where it can,
+// TestOpenVpnClientKeyExchangeHybrid.
 func TestOpenVpnKeyExchangeGroups(t *testing.T) {
+	both := []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+	hybridOnly := []tls.CurveID{tls.X25519MLKEM768}
+	for _, c := range []struct {
+		server []tls.CurveID
+		client []tls.CurveID
+		// the group negotiated, or "" for a refused handshake
+		group string
+	}{
+		{server: both, client: both, group: "X25519MLKEM768"},
+		{server: both, client: []tls.CurveID{tls.X25519}, group: "X25519"},
+		{server: hybridOnly, client: both, group: "X25519MLKEM768"},
+		{server: hybridOnly, client: []tls.CurveID{tls.X25519}, group: ""},
+	} {
+		pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+		bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+			settings.CurvePreferences = c.server
+		})
+		profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-groups", newOvpnTestTun())
+		_, tlsConn := newOvpnReferenceClient(t, bridge, profile, c.client)
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		err := tlsConn.HandshakeContext(ctx)
+		cancel()
+		if c.group == "" {
+			if err == nil {
+				t.Fatalf("server %v, client %v: a client without the group completed a handshake with %s", c.server, c.client, tlsConn.ConnectionState().CurveID)
+			}
+			// the server's handshake_failure alert, as OpenSSL reports it
+			// ("SSL alert number 40")
+			if !strings.Contains(err.Error(), "handshake failure") {
+				t.Fatalf("server %v, client %v: refused with %v, not a handshake failure", c.server, c.client, err)
+			}
+			waitOvpnCondition(t, 10*time.Second, "the refusal to be counted", func() bool {
+				return bridge.proxy.Stats().Refusals["tls"] == 1
+			})
+			if stats := bridge.proxy.Stats(); len(stats.KeyExchanges) != 0 || stats.Established != 0 {
+				t.Fatalf("server %v, client %v: key exchanges = %v, established = %d", c.server, c.client, stats.KeyExchanges, stats.Established)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("server %v, client %v: handshake: %v", c.server, c.client, err)
+		}
+		if got := tlsConn.ConnectionState().CurveID.String(); got != c.group {
+			t.Fatalf("server %v, client %v: the client negotiated %s, want %s", c.server, c.client, got, c.group)
+		}
+		waitOvpnCondition(t, 10*time.Second, "the handshake to be counted", func() bool {
+			return 0 < len(bridge.proxy.Stats().KeyExchanges)
+		})
+		if got := bridge.proxy.Stats().KeyExchanges; len(got) != 1 || got[c.group] != 1 {
+			t.Fatalf("server %v, client %v: key exchanges = %v", c.server, c.client, got)
+		}
+	}
+}
+
+// Whether the openvpn client can offer the key exchange group. The client
+// runs the profile's settings offering that group alone, against a udp socket
+// of this test's own, never the bridge. A client whose TLS library lacks the
+// group stops when it sets its groups at startup, before it sends anything
+// (OpenSSL before 3.5 lacks X25519MLKEM768: "Failed to set allowed TLS group
+// list"), or warns that the group is unknown and leaves it out; a client that
+// has it sends its first reset. So a server's refusal can never read as a
+// missing group. The other result is the client's log.
+func ovpnClientOffersGroup(t testing.TB, binary string, pki *ovpnTestPki, group string) (bool, string) {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var profileId OpenVpnProfileId
+	copy(profileId[:], connect.NewId().Bytes())
+	profile, err := pki.issuer.IssueProfile(profileId, "127.0.0.1", conn.LocalAddr().(*net.UDPAddr).Port, OpenVpnTransportUdp, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	client := runOvpnTestClient(t, binary, ovpnWithOption(profile.Ovpn, "tls-groups "+group))
+	defer client.stop()
+	// the first datagram's opcode: P_CONTROL_HARD_RESET_CLIENT_V3 (10); closed
+	// with none at the read deadline
+	firstOpcodes := make(chan byte, 1)
+	go func() {
+		defer close(firstOpcodes)
+		b := make([]byte, 2048)
+		if n, _, err := conn.ReadFromUDP(b); err == nil && 0 < n {
+			firstOpcodes <- b[0] >> 3
+		}
+	}()
+	var opcode byte
+	var sent bool
+	select {
+	case opcode, sent = <-firstOpcodes:
+	case <-client.exited:
+		// what it sent before it exited is queued already
+		if err := conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		opcode, sent = <-firstOpcodes
+	}
+	if !sent {
+		select {
+		case <-client.exited:
+			return false, client.output()
+		default:
+			t.Fatalf("the openvpn client offering %s neither sent a reset nor exited in 20s:\n%s", group, client.output())
+		}
+	}
+	if opcode != 10 {
+		t.Fatalf("the openvpn client offering %s sent opcode %d first, not its reset:\n%s", group, opcode, client.output())
+	}
+	return !strings.Contains(client.output(), "unknown curve/group specified: "+group), client.output()
+}
+
+// The real openvpn client offering X25519 alone: it connects when X25519 is
+// allowed, and is refused by TLS when X25519MLKEM768 alone is.
+func TestOpenVpnClientKeyExchangeClassical(t *testing.T) {
 	binary := ovpnClientBinary(t)
 	for _, c := range []struct {
-		name     string
 		server   []tls.CurveID
-		client   string
 		connects bool
-		group    string
 	}{
-		{"hybrid offered, hybrid or x25519 allowed", []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "", true, "X25519MLKEM768"},
-		{"x25519 offered, hybrid or x25519 allowed", []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, "tls-groups X25519", true, "X25519"},
-		{"hybrid offered, hybrid only", []tls.CurveID{tls.X25519MLKEM768}, "", true, "X25519MLKEM768"},
-		{"x25519 offered, hybrid only", []tls.CurveID{tls.X25519MLKEM768}, "tls-groups X25519", false, ""},
+		{server: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}, connects: true},
+		{server: []tls.CurveID{tls.X25519MLKEM768}, connects: false},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			pki := newOvpnTestPki(t, OpenVpnProfileTls{})
-			bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
-				settings.CurvePreferences = c.server
-			})
-			profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-groups", newOvpnTestTun())
-			ovpn := profile.Ovpn
-			if c.client != "" {
-				ovpn = ovpnWithOption(ovpn, c.client)
+		pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+		bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+			settings.CurvePreferences = c.server
+		})
+		profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-groups", newOvpnTestTun())
+		client := runOvpnTestClient(t, binary, ovpnWithOption(profile.Ovpn, "tls-groups X25519"), "--hand-window", "5")
+		if c.connects {
+			client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+			if got := bridge.proxy.Stats().KeyExchanges; len(got) != 1 || got["X25519"] != 1 {
+				t.Fatalf("server %v: key exchanges = %v", c.server, got)
 			}
-			client := runOvpnTestClient(t, binary, ovpn, "--hand-window", "5")
-			if c.connects {
-				client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
-				if got := bridge.proxy.Stats().KeyExchanges; got[c.group] != 1 {
-					t.Fatalf("key exchanges = %v", got)
-				}
-				return
-			}
+		} else {
 			client.waitFor(t, "TLS Error", 20*time.Second)
 			if bridge.proxy.Stats().Established != 0 {
-				t.Fatalf("a client without the group connected")
+				t.Fatalf("server %v: a client without the group connected", c.server)
 			}
+		}
+		client.stop()
+	}
+}
+
+// The real openvpn client offering X25519MLKEM768 first: the bridge takes it,
+// with or without X25519 allowed. Only a client whose TLS library cannot offer
+// the group skips, as ovpnClientOffersGroup shows before the bridge is
+// involved; any refusal after that fails.
+func TestOpenVpnClientKeyExchangeHybrid(t *testing.T) {
+	binary := ovpnClientBinary(t)
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	// the probe itself works: every client offers X25519
+	if ok, output := ovpnClientOffersGroup(t, binary, pki, "X25519"); !ok {
+		t.Fatalf("the openvpn client offering X25519 did not send its reset:\n%s", output)
+	}
+	if ok, output := ovpnClientOffersGroup(t, binary, pki, "X25519MLKEM768"); !ok {
+		lines := []string{}
+		for line := range strings.SplitSeq(output, "\n") {
+			if strings.Contains(line, "library versions") || strings.Contains(line, "X25519MLKEM768") || strings.Contains(line, "fatal") {
+				lines = append(lines, strings.TrimSpace(line))
+			}
+		}
+		t.Skipf("%s cannot offer X25519MLKEM768: its TLS library lacks the group (OpenSSL has it from 3.5); the bridge's hybrid groups are covered by TestOpenVpnKeyExchangeGroups:\n%s", binary, strings.Join(lines, "\n"))
+	}
+	for _, server := range [][]tls.CurveID{
+		{tls.X25519MLKEM768, tls.X25519},
+		{tls.X25519MLKEM768},
+	} {
+		bridge := newOvpnTestBridge(t, pki, "127.0.0.1", func(settings *OpenVpnProxySettings) {
+			settings.CurvePreferences = server
 		})
+		profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-groups", newOvpnTestTun())
+		client := runOvpnTestClient(t, binary, ovpnWithOption(profile.Ovpn, "tls-groups X25519MLKEM768:X25519"), "--hand-window", "5")
+		client.waitFor(t, "Initialization Sequence Completed", 30*time.Second)
+		if got := bridge.proxy.Stats().KeyExchanges; len(got) != 1 || got["X25519MLKEM768"] != 1 {
+			t.Fatalf("server %v: key exchanges = %v", server, got)
+		}
+		client.stop()
 	}
 }
 
