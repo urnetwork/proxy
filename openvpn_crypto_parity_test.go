@@ -1355,21 +1355,17 @@ func (self *ovpnReferenceClient) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Runs a whole session of the bridge against a client that shares no crypto
-// with it: the wrapped client key and reset, TLS over tls-crypt, the exported
-// data keys, and an echo through the tunnel. The bridge's own choice of
-// exporter label, key length and directions is what the client has to match.
-func TestOpenVpnSessionMatchesReferenceClient(t *testing.T) {
-	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
-	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
-	tun := newOvpnTestTun()
-	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-reference", tun)
-
+// A reference client of the profile over udp, its reset answered by the
+// bridge, and its TLS session over the control channel, not yet handshaken.
+// The session offers the key exchange groups, or crypto/tls's defaults when
+// there are none. The socket closes with the test.
+func newOvpnReferenceClient(t testing.TB, bridge *ovpnTestBridge, profile *OpenVpnIssuedProfile, curvePreferences []tls.CurveID) (*ovpnReferenceClient, *tls.Conn) {
+	t.Helper()
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bridge.udpPort})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -1396,11 +1392,27 @@ func TestOpenVpnSessionMatchesReferenceClient(t *testing.T) {
 	serverCas := x509.NewCertPool()
 	serverCas.AppendCertsFromPEM([]byte(profile.CaCertPem))
 	tlsConn := tls.Client(client, &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		Certificates: []tls.Certificate{certificate},
-		RootCAs:      serverCas,
-		ServerName:   OpenVpnServerName,
+		MinVersion:       tls.VersionTLS13,
+		Certificates:     []tls.Certificate{certificate},
+		RootCAs:          serverCas,
+		ServerName:       OpenVpnServerName,
+		CurvePreferences: curvePreferences,
 	})
+	return client, tlsConn
+}
+
+// Runs a whole session of the bridge against a client that shares no crypto
+// with it: the wrapped client key and reset, TLS over tls-crypt, the exported
+// data keys, and an echo through the tunnel. The bridge's own choice of
+// exporter label, key length and directions is what the client has to match.
+func TestOpenVpnSessionMatchesReferenceClient(t *testing.T) {
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	tun := newOvpnTestTun()
+	profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-reference", tun)
+
+	client, tlsConn := newOvpnReferenceClient(t, bridge, profile, nil)
+	conn := client.Conn
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	if err := tlsConn.HandshakeContext(ctx); err != nil {

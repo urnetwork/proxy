@@ -5,8 +5,11 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -348,4 +351,113 @@ func TestOpenVpnListenerLossReleasesSessionDevice(t *testing.T) {
 	if _, attached := tun.attached(); attached {
 		t.Fatal("the stopped session is still attached")
 	}
+}
+
+// A logger that holds the goroutine writing the first line that contains
+// hold until release closes, and drops every line.
+type ovpnHoldingLogger struct {
+	hold     string
+	holdOnce sync.Once
+	held     chan struct{}
+	release  chan struct{}
+}
+
+func newOvpnHoldingLogger(hold string) *ovpnHoldingLogger {
+	return &ovpnHoldingLogger{hold: hold, held: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (self *ovpnHoldingLogger) line(text string) {
+	if !strings.Contains(text, self.hold) {
+		return
+	}
+	first := false
+	self.holdOnce.Do(func() {
+		first = true
+		close(self.held)
+	})
+	if first {
+		<-self.release
+	}
+}
+
+func (self *ovpnHoldingLogger) Info(args ...any) { self.line(fmt.Sprint(args...)) }
+func (self *ovpnHoldingLogger) Infof(format string, args ...any) {
+	self.line(fmt.Sprintf(format, args...))
+}
+func (self *ovpnHoldingLogger) Warningf(format string, args ...any) {
+	self.line(fmt.Sprintf(format, args...))
+}
+func (self *ovpnHoldingLogger) Errorf(format string, args ...any) {
+	self.line(fmt.Sprintf(format, args...))
+}
+func (self *ovpnHoldingLogger) V(level int32) connect.Verbose { return ovpnHoldingVerbose{self} }
+
+type ovpnHoldingVerbose struct {
+	log *ovpnHoldingLogger
+}
+
+func (self ovpnHoldingVerbose) Enabled() bool    { return true }
+func (self ovpnHoldingVerbose) Info(args ...any) { self.log.Info(args...) }
+func (self ovpnHoldingVerbose) Infof(format string, args ...any) {
+	self.log.Infof(format, args...)
+}
+
+// CloseAndWait returns only once the bridge's goroutines have ended. A key in
+// its handshake ends when Close closes its session, and then logs why; with
+// that line held in the logger, CloseAndWait must still be waiting. Close
+// alone left the key's goroutine running, so a test's logger was written to
+// after its test had ended (a data race under -race, in a few runs of forty).
+func TestOpenVpnCloseAndWaitJoinsSessionGoroutines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		logger := newOvpnHoldingLogger("session ended")
+		settings := DefaultOpenVpnProxySettings()
+		settings.Log = logger
+		p := NewOpenVpnProxy(t.Context(), settings)
+		session, _ := ovpnEndTestSession(p, false)
+		session.start()
+		synctest.Wait()
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			_ = p.CloseAndWait()
+		}()
+		<-logger.held
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Errorf("CloseAndWait returned while the session's key was still ending")
+		default:
+		}
+		close(logger.release)
+		<-closed
+	})
+}
+
+// Close closes the sessions made while it waited for the others' last control
+// messages. An established key reads its control channel until its session
+// closes, and nothing else closes a session once the bridge is closed, so
+// CloseAndWait would wait for it forever.
+func TestOpenVpnCloseClosesSessionsMadeWhileFlushing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewOpenVpnProxyWithDefaults(t.Context())
+		flushing, keyState := ovpnEndTestSession(p, true)
+		func() {
+			flushing.lock.Lock()
+			defer flushing.lock.Unlock()
+			keyState.reliable.queue(ovpnOpControlV1, []byte{0})
+		}()
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			_ = p.CloseAndWait()
+		}()
+		// Close waits for the unacked message
+		synctest.Wait()
+		late := ovpnLifecycleTestSession(p, &OpenVpnClient{ProfileId: OpenVpnProfileId{2}, Transport: OpenVpnTransportUdp})
+		<-closed
+		if !late.isClosed() {
+			t.Errorf("a session made while the bridge closed is still open")
+			late.close("test")
+		}
+	})
 }
