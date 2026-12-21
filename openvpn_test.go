@@ -465,7 +465,7 @@ func TestOpenVpnClientConnects(t *testing.T) {
 }
 
 func TestOpenVpnProfileIssue(t *testing.T) {
-	pki := newOvpnTestPki(t, OpenVpnProfileTls{Tls13CipherSuite: "TLS_AES_256_GCM_SHA384", Groups: []string{"X25519MLKEM768", "X25519"}})
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{Tls13CipherSuite: "TLS_AES_256_GCM_SHA384", Groups: []string{"X25519", "secp384r1"}})
 	var profileId OpenVpnProfileId
 	copy(profileId[:], connect.NewId().Bytes())
 	for _, transport := range []string{OpenVpnTransportUdp, OpenVpnTransportTcp} {
@@ -480,7 +480,7 @@ func TestOpenVpnProfileIssue(t *testing.T) {
 			"remote edge.example.com 7134\n",
 			"tls-version-min 1.3\n",
 			"tls-ciphersuites TLS_AES_256_GCM_SHA384\n",
-			"tls-groups X25519MLKEM768:X25519\n",
+			"tls-groups X25519:secp384r1\n",
 			"data-ciphers AES-256-GCM\n",
 			"verify-x509-name urnetwork-openvpn name\n",
 			"<tls-crypt-v2>\n-----BEGIN OpenVPN tls-crypt-v2 client key-----",

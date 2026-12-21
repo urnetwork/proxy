@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,13 +38,46 @@ func ValidOpenVpnTransport(transport string) bool {
 	return transport == OpenVpnTransportUdp || transport == OpenVpnTransportTcp
 }
 
-// The TLS settings a profile file pins, which the bridge enforces: a TLS 1.3
-// suite, when one is pinned, and the key exchange groups, when they are.
+// The TLS settings a profile file pins: a TLS 1.3 suite, when one is pinned,
+// which the bridge enforces, and the key exchange groups, when they are named.
 type OpenVpnProfileTls struct {
 	// e.g. TLS_AES_256_GCM_SHA384; empty offers the client's default suites
 	Tls13CipherSuite string
-	// e.g. X25519MLKEM768:X25519; empty offers the client's default groups
+	// e.g. {"X25519", "secp384r1"}, written as `tls-groups X25519:secp384r1`;
+	// only openVpnPortableTlsGroups' names, each group once. Empty offers the
+	// client's default groups, so a client with the hybrid X25519MLKEM768
+	// offers it and the bridge takes it first; a named list keeps every
+	// client to the groups it names.
 	Groups []string
+}
+
+// The groups a profile's tls-groups line may name, and the group each name
+// is: the TLS 1.3 groups that openvpn takes by that name on OpenSSL 1.1.1 and
+// on 3.0. A line with a name the client's OpenSSL does not take, or with a
+// group named twice, stops openvpn at startup ("Failed to set allowed TLS
+// group list"), as openvpn 2.6.19 on OpenSSL 3.0.13 does with the hybrid
+// X25519MLKEM768, which needs OpenSSL 3.5. OpenSSL 3.0 also takes P-256,
+// P-384, P-521, lower case x25519 and x448, and ffdhe2048 to ffdhe8192, but
+// openvpn on 1.1.1 looks a name up as OpenSSL's short name, with secp256r1
+// its one alias, and 1.1.1 has no finite-field groups in TLS 1.3. A client
+// also needs a group the bridge takes: its CurvePreferences, X25519MLKEM768
+// and X25519 by default, and never X448, which Go's TLS does not have.
+var openVpnPortableTlsGroups = map[string]string{
+	"X25519":     "X25519",
+	"X448":       "X448",
+	"secp256r1":  "P-256",
+	"prime256v1": "P-256",
+	"secp384r1":  "P-384",
+	"secp521r1":  "P-521",
+}
+
+// The portable name of a group that OpenSSL 3.0 alone takes by another name.
+var openVpnTlsGroupPortableNames = map[string]string{
+	"P-256":  "secp256r1",
+	"P-384":  "secp384r1",
+	"P-521":  "secp521r1",
+	"x25519": "X25519",
+	"x448":   "X448",
 }
 
 // A new profile: the file, and its parts for routers that take them one by
@@ -87,6 +121,29 @@ func NewOpenVpnIssuer(caCertPem []byte, caKeyPem []byte, tlsCryptV2ServerKeyPem 
 	if err != nil {
 		return nil, err
 	}
+	// refused here, before any profile, since every profile would carry the
+	// line and a client whose OpenSSL cannot take it never starts
+	groupNames := map[string]string{}
+	for _, name := range profileTls.Groups {
+		group, ok := openVpnPortableTlsGroups[name]
+		if !ok {
+			reason := "it is not a TLS 1.3 group that openvpn takes by this name on both OpenSSL 1.1.1 and 3.0"
+			if strings.Contains(strings.ToUpper(name), "MLKEM") {
+				reason = "it needs OpenSSL 3.5+; leave Groups empty and clients negotiate hybrid themselves"
+			} else if portableName, ok := openVpnTlsGroupPortableNames[name]; ok {
+				reason = fmt.Sprintf("openvpn on OpenSSL 1.1.1 does not take this name; write %s", portableName)
+			} else if strings.HasPrefix(name, "ffdhe") {
+				reason = "OpenSSL 1.1.1 has no finite-field groups in TLS 1.3"
+			}
+			return nil, fmt.Errorf("openvpn profile tls group %q: %s", name, reason)
+		}
+		if otherName, ok := groupNames[group]; ok {
+			return nil, fmt.Errorf("openvpn profile tls group %q is %s again, after %q: openvpn exits at startup on a group named twice", name, group, otherName)
+		}
+		groupNames[group] = name
+	}
+	// the issuer's own copy, so the caller's slice cannot change what was checked
+	profileTls.Groups = slices.Clone(profileTls.Groups)
 	return &OpenVpnIssuer{
 		caCert:              caCert,
 		caCertPem:           pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw}),
@@ -162,13 +219,14 @@ func (self *OpenVpnIssuer) IssueProfile(
 		NotAfter:          notAfter,
 	}
 	clear(keyDer)
-	profile.Ovpn = OpenVpnProfileText(profile, serverName, port, transport, self.tls)
+	profile.Ovpn = openVpnProfileText(profile, serverName, port, transport, self.tls)
 	return profile, nil
 }
 
 // The profile file: the client settings the bridge accepts, and the four
-// credentials inline.
-func OpenVpnProfileText(profile *OpenVpnIssuedProfile, serverName string, port int, transport string, profileTls OpenVpnProfileTls) string {
+// credentials inline. profileTls is the issuer's, which NewOpenVpnIssuer
+// checked.
+func openVpnProfileText(profile *OpenVpnIssuedProfile, serverName string, port int, transport string, profileTls OpenVpnProfileTls) string {
 	lines := []string{
 		"# URnetwork OpenVPN profile " + profile.ProfileId.String(),
 		"# The tunnel ends on URnetwork's proxy host and has no sealed session.",
