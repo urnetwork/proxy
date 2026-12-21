@@ -1423,6 +1423,15 @@ func (self *ovpnUdpTransport) close() {}
 // A tcp client: packets with a 16 bit length, written by one goroutine from a
 // bounded queue, so a slow client never blocks the session. A full queue
 // drops, as a full udp path does; the control channel resends.
+//
+// Each frame is a pooled message buffer (connect message_pool.go) that send
+// takes and hands to the queue. Whoever receives a frame from the queue owns
+// it and returns it to the pool: the writer once it has written the frame, or
+// a drain once the transport has ended. The writer ends the transport as it
+// stops, for any reason, and then drains the queue. A send that queued its
+// frame and then finds the transport ended drains too, because the writer's
+// drain may have run before the frame went in. Each frame is received from
+// the queue once, so it is returned once, and none is left in the queue.
 type ovpnTcpTransport struct {
 	conn      net.Conn
 	addr      netip.AddrPort
@@ -1440,6 +1449,10 @@ func newOvpnTcpTransport(ctx context.Context, conn net.Conn, addr netip.AddrPort
 	}
 	go connect.HandleError(func() {
 		defer conn.Close()
+		// the transport ends before the drain, so a send after the drain
+		// returns its own frame
+		defer t.drain()
+		defer t.close()
 		for {
 			select {
 			case <-ctx.Done():
@@ -1448,8 +1461,9 @@ func newOvpnTcpTransport(ctx context.Context, conn net.Conn, addr netip.AddrPort
 				return
 			case frame := <-t.queue:
 				_ = conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-				if _, err := conn.Write(frame); err != nil {
-					t.close()
+				_, err := conn.Write(frame)
+				connect.MessagePoolReturn(frame)
+				if err != nil {
 					return
 				}
 			}
@@ -1458,17 +1472,42 @@ func newOvpnTcpTransport(ctx context.Context, conn net.Conn, addr netip.AddrPort
 	return t
 }
 
+// The caller keeps packet; the frame is a pooled copy the queue owns.
 func (self *ovpnTcpTransport) send(packet []byte) error {
-	frame := make([]byte, 2+len(packet))
-	binary.BigEndian.PutUint16(frame[0:2], uint16(len(packet)))
-	copy(frame[2:], packet)
 	select {
 	case <-self.done:
 		return errOvpnSessionClosed
-	case self.queue <- frame:
-		return nil
 	default:
+	}
+	frame := connect.MessagePoolGet(2 + len(packet))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(packet)))
+	copy(frame[2:], packet)
+	select {
+	case self.queue <- frame:
+	default:
+		connect.MessagePoolReturn(frame)
 		return errors.New("openvpn tcp queue full")
+	}
+	// the transport may have ended, and its writer drained the queue, before
+	// the frame went in
+	select {
+	case <-self.done:
+		self.drain()
+	default:
+	}
+	return nil
+}
+
+// Returns the frames in the queue to the pool. Called once the transport has
+// ended: a frame received here is not written.
+func (self *ovpnTcpTransport) drain() {
+	for {
+		select {
+		case frame := <-self.queue:
+			connect.MessagePoolReturn(frame)
+		default:
+			return
+		}
 	}
 }
 
