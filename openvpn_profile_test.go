@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -143,5 +144,60 @@ func TestOpenVpnIssuerKeepsCheckedGroups(t *testing.T) {
 	groups[0] = "X25519MLKEM768"
 	if got := ovpnTestOptionLines(ovpnTestProfileText(t, issuer), "tls-groups"); len(got) != 1 || got[0] != "tls-groups X25519:secp384r1" {
 		t.Fatalf("the profile's tls-groups lines are %q", got)
+	}
+}
+
+// A tls-ciphersuites line without a suite the client's OpenSSL knows stops
+// openvpn at startup: openvpn 2.6.19 on OpenSSL 3.0.13 exits with "Failed to
+// set restricted TLS 1.3 cipher list" on BOGUS or a lower case name, and a
+// CCM suite, which Go's TLS lacks, fails the bridge's handshake. The issuer
+// refuses each, and the line injection an unchecked suite allowed.
+func TestOpenVpnIssuerRefusesSuitesOpenSslOrBridgeLacks(t *testing.T) {
+	for _, suite := range []string{
+		"BOGUS",
+		"tls_aes_256_gcm_sha384",
+		// openvpn turns this spelling into TLS_AES_256_GCM_SHA384; the issuer
+		// writes only the name every TLS stack has
+		"TLS-AES-256-GCM-SHA384",
+		"TLS_AES_128_CCM_SHA256",
+		"TLS_AES_128_CCM_8_SHA256",
+		"TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
+		"TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+		"TLS_AES_256_GCM_SHA384\nremote evil.example 1",
+	} {
+		issuer, err := newOvpnTestIssuer(t, OpenVpnProfileTls{Tls13CipherSuite: suite})
+		if err == nil {
+			t.Errorf("suite %q: the issuer took it and writes %q", suite, ovpnTestOptionLines(ovpnTestProfileText(t, issuer), "tls-ciphersuites"))
+			continue
+		}
+		if issuer != nil {
+			t.Errorf("suite %q: an issuer with the error %v", suite, err)
+		}
+		if !strings.Contains(err.Error(), fmt.Sprintf("%q", suite)) || !strings.Contains(err.Error(), "TLS_AES_256_GCM_SHA384") {
+			t.Errorf("suite %q: the error %q does not name it and the suites taken", suite, err)
+		}
+	}
+}
+
+// The TLS 1.3 suites every side has are written as one tls-ciphersuites
+// line; no suite, no line.
+func TestOpenVpnIssuerWritesPortableSuites(t *testing.T) {
+	for _, c := range []struct {
+		suite string
+		want  []string
+	}{
+		{suite: "", want: nil},
+		{suite: "TLS_AES_128_GCM_SHA256", want: []string{"tls-ciphersuites TLS_AES_128_GCM_SHA256"}},
+		{suite: "TLS_AES_256_GCM_SHA384", want: []string{"tls-ciphersuites TLS_AES_256_GCM_SHA384"}},
+		{suite: "TLS_CHACHA20_POLY1305_SHA256", want: []string{"tls-ciphersuites TLS_CHACHA20_POLY1305_SHA256"}},
+	} {
+		issuer, err := newOvpnTestIssuer(t, OpenVpnProfileTls{Tls13CipherSuite: c.suite})
+		if err != nil {
+			t.Errorf("suite %q: %v", c.suite, err)
+			continue
+		}
+		if got := ovpnTestOptionLines(ovpnTestProfileText(t, issuer), "tls-ciphersuites"); strings.Join(got, "\n") != strings.Join(c.want, "\n") {
+			t.Errorf("suite %q: the profile's tls-ciphersuites lines are %q, want %q", c.suite, got, c.want)
+		}
 	}
 }

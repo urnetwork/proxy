@@ -41,7 +41,9 @@ func ValidOpenVpnTransport(transport string) bool {
 // The TLS settings a profile file pins: a TLS 1.3 suite, when one is pinned,
 // which the bridge enforces, and the key exchange groups, when they are named.
 type OpenVpnProfileTls struct {
-	// e.g. TLS_AES_256_GCM_SHA384; empty offers the client's default suites
+	// e.g. TLS_AES_256_GCM_SHA384; only TLS_AES_128_GCM_SHA256,
+	// TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256. Empty offers
+	// the client's default suites.
 	Tls13CipherSuite string
 	// e.g. {"X25519", "secp384r1"}, written as `tls-groups X25519:secp384r1`;
 	// only openVpnPortableTlsGroups' names, each group once. Empty offers the
@@ -123,6 +125,15 @@ func NewOpenVpnIssuer(caCertPem []byte, caKeyPem []byte, tlsCryptV2ServerKeyPem 
 	}
 	// refused here, before any profile, since every profile would carry the
 	// line and a client whose OpenSSL cannot take it never starts
+	switch profileTls.Tls13CipherSuite {
+	// the TLS 1.3 suites OpenSSL 1.1.1 and 3.0 have by these names and Go's
+	// TLS has, so the bridge can meet and enforce the pin: openvpn exits at
+	// startup on a line without a suite its OpenSSL knows ("Failed to set
+	// restricted TLS 1.3 cipher list"), and a CCM suite fails the handshake
+	case "", "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256":
+	default:
+		return nil, fmt.Errorf("openvpn profile tls 1.3 suite %q: it is not TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256, the suites OpenSSL 1.1.1 and 3.0 and the bridge's Go TLS all have", profileTls.Tls13CipherSuite)
+	}
 	groupNames := map[string]string{}
 	for _, name := range profileTls.Groups {
 		group, ok := openVpnPortableTlsGroups[name]
