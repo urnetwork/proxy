@@ -98,8 +98,9 @@ func TestOpenVpnIssuerRefusesGroupsOpenSslLacks(t *testing.T) {
 	}
 }
 
-// The groups openvpn takes on OpenSSL 1.1.1 and 3.0 are written as one
-// tls-groups line, in their order, joined by colons; no groups, no line.
+// The groups openvpn takes on OpenSSL 1.1.1 and 3.0, X25519 among them, are
+// written as one tls-groups line, in their order, joined by colons; no
+// groups, no line.
 func TestOpenVpnIssuerWritesPortableGroups(t *testing.T) {
 	for _, c := range []struct {
 		groups []string
@@ -108,12 +109,11 @@ func TestOpenVpnIssuerWritesPortableGroups(t *testing.T) {
 		{groups: nil, want: nil},
 		{groups: []string{}, want: nil},
 		{groups: []string{"X25519"}, want: []string{"tls-groups X25519"}},
-		{groups: []string{"X448"}, want: []string{"tls-groups X448"}},
-		{groups: []string{"secp256r1"}, want: []string{"tls-groups secp256r1"}},
-		{groups: []string{"prime256v1"}, want: []string{"tls-groups prime256v1"}},
-		{groups: []string{"secp384r1"}, want: []string{"tls-groups secp384r1"}},
-		{groups: []string{"secp521r1"}, want: []string{"tls-groups secp521r1"}},
+		{groups: []string{"X25519", "X448"}, want: []string{"tls-groups X25519:X448"}},
+		{groups: []string{"secp256r1", "X25519"}, want: []string{"tls-groups secp256r1:X25519"}},
+		{groups: []string{"X25519", "prime256v1"}, want: []string{"tls-groups X25519:prime256v1"}},
 		{groups: []string{"X25519", "secp384r1"}, want: []string{"tls-groups X25519:secp384r1"}},
+		{groups: []string{"X25519", "secp521r1"}, want: []string{"tls-groups X25519:secp521r1"}},
 		{groups: []string{"secp521r1", "X448", "prime256v1", "X25519", "secp384r1"}, want: []string{"tls-groups secp521r1:X448:prime256v1:X25519:secp384r1"}},
 	} {
 		issuer, err := newOvpnTestIssuer(t, OpenVpnProfileTls{Groups: c.groups})
@@ -129,6 +129,36 @@ func TestOpenVpnIssuerWritesPortableGroups(t *testing.T) {
 		// after the version floor, before the data channel
 		if 0 < len(c.want) && !strings.Contains(ovpn, "tls-version-min 1.3\n"+c.want[0]+"\ndata-ciphers "+OpenVpnDataCipher+"\n") {
 			t.Errorf("groups %q: the tls-groups line is out of place:\n%s", c.groups, ovpn)
+		}
+	}
+}
+
+// The bridge's TLS offers X25519MLKEM768 and X25519, and a named list keeps
+// a client to its groups, so a list without X25519 makes a profile no client
+// can connect with: a client kept to secp384r1 gets a handshake failure from
+// the bridge. The issuer refuses such a list and says what is missing.
+func TestOpenVpnIssuerRefusesGroupsWithoutX25519(t *testing.T) {
+	for _, groups := range [][]string{
+		{"secp384r1"},
+		{"X448"},
+		{"secp256r1"},
+		{"prime256v1"},
+		{"secp521r1"},
+		{"secp256r1", "secp521r1"},
+		{"prime256v1", "X448", "secp384r1"},
+	} {
+		issuer, err := newOvpnTestIssuer(t, OpenVpnProfileTls{Groups: groups})
+		if err == nil {
+			t.Errorf("groups %q: the issuer took them and writes %q", groups, ovpnTestOptionLines(ovpnTestProfileText(t, issuer), "tls-groups"))
+			continue
+		}
+		if issuer != nil {
+			t.Errorf("groups %q: an issuer with the error %v", groups, err)
+		}
+		for _, want := range []string{fmt.Sprintf("%q", strings.Join(groups, ":")), "lack X25519", "X25519MLKEM768 and X25519"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("groups %q: the error %q lacks %q", groups, err, want)
+			}
 		}
 	}
 }

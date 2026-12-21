@@ -46,10 +46,10 @@ type OpenVpnProfileTls struct {
 	// the client's default suites.
 	Tls13CipherSuite string
 	// e.g. {"X25519", "secp384r1"}, written as `tls-groups X25519:secp384r1`;
-	// only openVpnPortableTlsGroups' names, each group once. Empty offers the
-	// client's default groups, so a client with the hybrid X25519MLKEM768
-	// offers it and the bridge takes it first; a named list keeps every
-	// client to the groups it names.
+	// only openVpnPortableTlsGroups' names, each group once, and X25519
+	// among them. Empty offers the client's default groups, so a client with
+	// the hybrid X25519MLKEM768 offers it and the bridge takes it first; a
+	// named list keeps every client to the groups it names.
 	Groups []string
 }
 
@@ -63,7 +63,9 @@ type OpenVpnProfileTls struct {
 // openvpn on 1.1.1 looks a name up as OpenSSL's short name, with secp256r1
 // its one alias, and 1.1.1 has no finite-field groups in TLS 1.3. A client
 // also needs a group the bridge takes: its CurvePreferences, X25519MLKEM768
-// and X25519 by default, and never X448, which Go's TLS does not have.
+// and X25519 by default, and never X448, which Go's TLS does not have. So a
+// named list must hold X25519, and the others follow as extras (owner,
+// 2026-12-21).
 var openVpnPortableTlsGroups = map[string]string{
 	"X25519":     "X25519",
 	"X448":       "X448",
@@ -152,6 +154,9 @@ func NewOpenVpnIssuer(caCertPem []byte, caKeyPem []byte, tlsCryptV2ServerKeyPem 
 			return nil, fmt.Errorf("openvpn profile tls group %q is %s again, after %q: openvpn exits at startup on a group named twice", name, group, otherName)
 		}
 		groupNames[group] = name
+	}
+	if _, ok := groupNames["X25519"]; 0 < len(profileTls.Groups) && !ok {
+		return nil, fmt.Errorf("openvpn profile tls groups %q lack X25519: the bridge's TLS offers X25519MLKEM768 and X25519, so a client kept to these groups never connects; add X25519 or leave Groups empty", strings.Join(profileTls.Groups, ":"))
 	}
 	// the issuer's own copy, so the caller's slice cannot change what was checked
 	profileTls.Groups = slices.Clone(profileTls.Groups)
