@@ -135,7 +135,7 @@ func ovpnTcpPoolTestPackets(t *testing.T, stream []byte) [][]byte {
 func TestOvpnTcpTransportWritesPooledFramesAndReturnsThem(t *testing.T) {
 	baseline := connect.MessagePoolOutstandingCount()
 	conn := newOvpnTcpPoolTestConn()
-	transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.1:1194"), 64)
+	transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.1:1194"), 64)
 
 	var packets [][]byte
 	for i := range 40 {
@@ -177,7 +177,7 @@ func TestOvpnTcpTransportReturnsFramesThatAreNotWritten(t *testing.T) {
 	conn := newOvpnTcpPoolTestConn()
 	conn.gate = make(chan struct{})
 	const queueSize = 8
-	transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.2:1194"), queueSize)
+	transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.2:1194"), queueSize)
 
 	// the writer holds a frame in its write; the queue fills behind it
 	queued := 0
@@ -215,7 +215,7 @@ func TestOvpnTcpTransportSendsRacingTheEndLeaveNoFrame(t *testing.T) {
 	for range 50 {
 		conn := newOvpnTcpPoolTestConn()
 		conn.discard = true
-		transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.7:1194"), 4096)
+		transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.7:1194"), 4096)
 		start := make(chan struct{})
 		var senders sync.WaitGroup
 		for i := range 4 {
@@ -250,7 +250,7 @@ func TestOvpnTcpTransportReturnsQueuedFramesWhenItsContextEnds(t *testing.T) {
 	conn := newOvpnTcpPoolTestConn()
 	conn.gate = make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
-	transport := newOvpnTcpTransport(ctx, conn, netip.MustParseAddrPort("192.0.2.3:1194"), 16)
+	transport := newOvpnTcpTransport(ctx, &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.3:1194"), 16)
 	for i := range 8 {
 		if err := transport.send(ovpnTcpPoolTestPacket(200, byte(i))); err != nil {
 			t.Fatal(err)
@@ -276,7 +276,7 @@ func TestOvpnTcpTransportReturnsQueuedFramesWhenItsContextEnds(t *testing.T) {
 func TestOvpnTcpTransportFrameIsNotUsedAfterItsReturn(t *testing.T) {
 	baseline := connect.MessagePoolOutstandingCount()
 	conn := newOvpnTcpPoolTestConn()
-	transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.4:1194"), 4096)
+	transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.4:1194"), 4096)
 
 	done := make(chan struct{})
 	var scribble sync.WaitGroup
@@ -333,7 +333,7 @@ func TestOvpnTcpTransportFrameIsNotUsedAfterItsReturn(t *testing.T) {
 func TestOvpnTcpTransportSendAllocatesNothing(t *testing.T) {
 	conn := newOvpnTcpPoolTestConn()
 	conn.discard = true
-	transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.5:1194"), 64)
+	transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.5:1194"), 64)
 	defer func() {
 		transport.close()
 		conn.waitClosed(t)
@@ -364,7 +364,7 @@ func TestOvpnTcpTransportSendAllocatesNothing(t *testing.T) {
 func BenchmarkOvpnTcpTransportSend(b *testing.B) {
 	conn := newOvpnTcpPoolTestConn()
 	conn.discard = true
-	transport := newOvpnTcpTransport(context.Background(), conn, netip.MustParseAddrPort("192.0.2.6:1194"), 64)
+	transport := newOvpnTcpTransport(context.Background(), &goroutineGroup{}, conn, netip.MustParseAddrPort("192.0.2.6:1194"), 64)
 	defer transport.close()
 	packet := ovpnTcpPoolTestPacket(1400, 0x43)
 	b.ReportAllocs()
