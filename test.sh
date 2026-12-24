@@ -41,6 +41,20 @@ for d in `find . -iname '*_test.go' | xargs -n 1 dirname | sort | uniq | paste -
     # fi
 done
 
+# The wg client trickle again without the race detector, at 16,384 clients:
+# under -race, as above, it runs with 4,096 (wg_perf_count_race_test.go).
+# WG_PERF_CLIENTS=32768 runs it at the test's full count. That is not the
+# default here: on a busy host its slowest route can take over half of the 5 s the
+# test allows. Ten runs of each count, all passed, on 24 cpus with GOMAXPROCS=4:
+#
+#   32,768 clients, host load 45 to 70
+#     whole test, s      98   41   41   79   42   37   78  132  135  106
+#     slowest route, s  2.16 0.75 0.52 1.48 1.24 0.43 1.65 1.98 2.79 1.36
+#   16,384 clients, host load about 54
+#     whole test, s      41   27   31   28   70   31   52   36   20   50
+#     slowest route, s  0.88 1.12 0.83 1.09 1.83 0.91 1.76 0.72 0.73 1.48
+WG_PERF_CLIENTS="${WG_PERF_CLIENTS:-16384}" go test -timeout 5m -count=1 -v -run '^TestWgProxyClientTrickleRouting$' . || exit $?
+
 # the linux tests that change iptables, in a disposable container (test-netns.sh)
 "$proxy_dir/test-netns.sh" || exit $?
 # stdbuf -i0 -o0 -e0 
