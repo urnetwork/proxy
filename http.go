@@ -259,6 +259,18 @@ func (self *HttpProxy) proxyConnectBudget() time.Duration {
 	return self.settings.ProxyConnectBudget
 }
 
+// budgetSpent reports whether a CONNECT's dial context has ended or its
+// deadline has passed. An attempt with a timer of its own over the same time
+// can end first, before the context's timer has run: the context then still
+// reports no error, and the clock decides.
+func budgetSpent(dialCtx context.Context) bool {
+	if dialCtx.Err() != nil {
+		return true
+	}
+	deadline, bounded := dialCtx.Deadline()
+	return bounded && !time.Now().Before(deadline)
+}
+
 // Listens for plain http; the serving scope owns the listener until hard shutdown.
 func (self *HttpProxy) ListenAndServe(ctx context.Context, network string, addr string) error {
 	listenConfig := net.ListenConfig{}
@@ -514,7 +526,7 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 		}
 		// checked after the wait: an attempt that ended with the budget also
 		// finds its backoff elapsed, and must not dial again
-		if dialCtx.Err() != nil {
+		if budgetSpent(dialCtx) {
 			watch.stop()
 			if handleCtx.Err() != nil {
 				// the client dropped the CONNECT, or the proxy is shutting down
