@@ -272,16 +272,23 @@ func TestConnectDoesNotDialPastItsDeadline(t *testing.T) {
 		}()
 
 		peer.SetReadDeadline(start.Add(time.Minute))
-		if status := readConnectStatus(t, peer); status != http.StatusGatewayTimeout {
-			t.Fatalf("status = %d, want 504", status)
-		}
-		if elapsed := time.Since(start); elapsed != budget {
-			t.Errorf("answered after %s, want the %s budget", elapsed, budget)
-		}
+		response, err := http.ReadResponse(bufio.NewReader(peer), &http.Request{Method: http.MethodConnect})
+		elapsed := time.Since(start)
+		// first of all, whether or not an answer came
 		attemptLock.Lock()
 		defer attemptLock.Unlock()
 		if want := []time.Duration{0}; !slices.Equal(attempts, want) {
 			t.Errorf("attempts at %v, want %v: dialed again past the deadline", attempts, want)
+		}
+		if err != nil {
+			t.Fatalf("the CONNECT was not answered: %v", err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusGatewayTimeout {
+			t.Errorf("status = %d, want 504", response.StatusCode)
+		}
+		if elapsed != budget {
+			t.Errorf("answered after %s, want the %s budget", elapsed, budget)
 		}
 		if ends := recorder.ends(); len(ends) != 1 || ends[0] != DialEndTimeout || !errors.Is(recorder.last().Err, dialTimeout) {
 			t.Errorf("outcomes %v (last %+v), want one timeout with the dial's own error", ends, recorder.last())
