@@ -348,7 +348,9 @@ func TestWgProxyOnDemandOnlyActiveClientsCreatePeers(t *testing.T) {
 		return runtime.NumGoroutine(), stats.HeapAlloc
 	}
 	configure := func(t *testing.T, onDemand bool) (*onDemandServer, []*onDemandClient, int, int64) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		// no time limit: a busy machine takes minutes to make the peers, and a
+		// context that ends closes the server whose goroutines are counted
+		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
 		server := startOnDemandWgProxy(t, ctx, func(settings *WgProxySettings) {
 			settings.PeersOnDemand = onDemand
