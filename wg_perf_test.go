@@ -112,8 +112,10 @@ func TestWgProxyClientTrickleRouting(t *testing.T) {
 	}
 
 	// routers: continuously route a random already-added client while the
-	// trickle runs, so routing genuinely overlaps client creation
-	routerCount := max(2, runtime.NumCPU())
+	// trickle runs, so routing genuinely overlaps client creation. As many as
+	// Go runs at once: more would only wait for each other's turn, and that
+	// wait would count as a packet's
+	routerCount := max(2, runtime.GOMAXPROCS(0))
 	var routers sync.WaitGroup
 	for r := 0; r < routerCount; r++ {
 		routers.Add(1)
