@@ -20,7 +20,8 @@ import "sync/atomic"
 // than something a client is entitled to cause.
 type SocksStats struct {
 	// CONNECT
-	ConnectDialErrors atomic.Uint64
+	ConnectDialErrors  atomic.Uint64
+	ConnectClientsGone atomic.Uint64 // the client left, or the proxy shut down, while its CONNECT dialed
 
 	// ASSOCIATE, client -> destination
 	AssociateOversizeDatagrams  atomic.Uint64 // over MaxDatagramSize: dropped, never truncated
@@ -28,6 +29,8 @@ type SocksStats struct {
 	AssociateForeignDatagrams   atomic.Uint64 // from a source other than the pinned client
 	AssociateDialErrors         atomic.Uint64
 	AssociateSendErrors         atomic.Uint64
+	AssociateQueueDrops         atomic.Uint64 // the association's queue at the shared relay was full
+	AssociateRelayReadErrors    atomic.Uint64 // the listener's shared relay failed a read
 
 	// ASSOCIATE, destination -> client
 	AssociateOversizeReplies atomic.Uint64
@@ -40,13 +43,16 @@ type SocksStats struct {
 
 // SocksStatsSnapshot is a plain-value copy of SocksStats, for reporting.
 type SocksStatsSnapshot struct {
-	ConnectDialErrors uint64
+	ConnectDialErrors  uint64
+	ConnectClientsGone uint64
 
 	AssociateOversizeDatagrams  uint64
 	AssociateMalformedDatagrams uint64
 	AssociateForeignDatagrams   uint64
 	AssociateDialErrors         uint64
 	AssociateSendErrors         uint64
+	AssociateQueueDrops         uint64
+	AssociateRelayReadErrors    uint64
 
 	AssociateOversizeReplies uint64
 	AssociateReplyErrors     uint64
@@ -57,13 +63,16 @@ type SocksStatsSnapshot struct {
 
 func (self *SocksStats) Snapshot() SocksStatsSnapshot {
 	return SocksStatsSnapshot{
-		ConnectDialErrors: self.ConnectDialErrors.Load(),
+		ConnectDialErrors:  self.ConnectDialErrors.Load(),
+		ConnectClientsGone: self.ConnectClientsGone.Load(),
 
 		AssociateOversizeDatagrams:  self.AssociateOversizeDatagrams.Load(),
 		AssociateMalformedDatagrams: self.AssociateMalformedDatagrams.Load(),
 		AssociateForeignDatagrams:   self.AssociateForeignDatagrams.Load(),
 		AssociateDialErrors:         self.AssociateDialErrors.Load(),
 		AssociateSendErrors:         self.AssociateSendErrors.Load(),
+		AssociateQueueDrops:         self.AssociateQueueDrops.Load(),
+		AssociateRelayReadErrors:    self.AssociateRelayReadErrors.Load(),
 
 		AssociateOversizeReplies: self.AssociateOversizeReplies.Load(),
 		AssociateReplyErrors:     self.AssociateReplyErrors.Load(),

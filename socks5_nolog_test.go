@@ -3,7 +3,11 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -125,6 +129,68 @@ func TestClientDrivenTrafficNeverLogs(t *testing.T) {
 		t.Error("AssociateDialErrors was not counted")
 	}
 	t.Logf("counted instead of logged: %+v", stats)
+}
+
+// formattedLogger keeps each line as it would be written, arguments included,
+// so a test can check what a line holds and not only that it was written.
+type formattedLogger struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (self *formattedLogger) record(format string, args ...any) {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	self.lines = append(self.lines, fmt.Sprintf(format, args...))
+}
+
+func (self *formattedLogger) Info(args ...any)                    { self.record("%s", fmt.Sprint(args...)) }
+func (self *formattedLogger) Infof(format string, args ...any)    { self.record(format, args...) }
+func (self *formattedLogger) Warningf(format string, args ...any) { self.record(format, args...) }
+func (self *formattedLogger) Errorf(format string, args ...any)   { self.record(format, args...) }
+func (self *formattedLogger) V(level int32) connect.Verbose       { return nopVerbose{} }
+
+func (self *formattedLogger) all() []string {
+	self.mu.Lock()
+	defer self.mu.Unlock()
+	return append([]string(nil), self.lines...)
+}
+
+// TestPanicLogHoldsNoClientAddress: a panic while serving a connection is
+// logged with the panic's value and nothing that identifies the client, not
+// its address and not its port (owner 2026-12-01: no logs, full stop).
+func TestPanicLogHoldsNoClientAddress(t *testing.T) {
+	logger := &formattedLogger{}
+	server := &socksServer{
+		settings:  testSettings(),
+		Log:       logger,
+		ValidUser: allowAll,
+		Dial: func(ctx context.Context, req *Request, network, addr string) (net.Conn, error) {
+			panic("synthetic dial panic")
+		},
+	}
+	addr, stop := startServer(t, server)
+	// stop is idempotent; the explicit call below waits for the session
+	defer stop()
+
+	tc := dialClient(t, addr)
+	defer tc.close()
+	tc.negotiateUserPass("u", "p")
+	clientAddr := tc.conn.LocalAddr().(*net.TCPAddr)
+	// the dial panics, so the server recovers and closes without a reply
+	tc.mustWrite(appendAddrSpec([]byte{socksVersion, cmdConnect, 0x00}, &AddrSpec{FQDN: "panic.test", Port: 80}))
+	io.Copy(io.Discard, tc.conn)
+	stop()
+
+	lines := logger.all()
+	if len(lines) != 1 || !strings.Contains(lines[0], "synthetic dial panic") {
+		t.Fatalf("lines = %q, want one line with the panic's value", lines)
+	}
+	for _, identifying := range []string{clientAddr.IP.String(), strconv.Itoa(clientAddr.Port)} {
+		if strings.Contains(lines[0], identifying) {
+			t.Errorf("line %q holds the client's %q", lines[0], identifying)
+		}
+	}
 }
 
 type errUnreachable struct{}
