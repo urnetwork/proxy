@@ -105,7 +105,7 @@ func TestForwardedRequestThatCannotBeSentIsAnswered(t *testing.T) {
 			if err != nil {
 				t.Fatalf("not answered within %s: %v", time.Since(start), err)
 			}
-			if response.StatusCode < 400 || http.StatusInternalServerError == response.StatusCode {
+			if response.StatusCode != http.StatusBadRequest {
 				t.Errorf("answered %d", response.StatusCode)
 			}
 			if time.Second < time.Since(start) {
