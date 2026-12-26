@@ -32,6 +32,8 @@ type HttpStats struct {
 	// plain http
 	RequestDialErrors   atomic.Uint64
 	RequestsNotReplayed atomic.Uint64 // failed after being sent, and not idempotent: not retried
+	RequestTimeouts     atomic.Uint64 // no attempt succeeded within the connect budget: answered 504
+	RequestsUnsendable  atomic.Uint64 // no absolute url or an unknown scheme, so never dialed: answered 400
 	ResponsesAborted    atomic.Uint64 // upstream died mid-body, after the head was on the wire
 	BodiesTooLarge      atomic.Uint64
 	UpgradeErrors       atomic.Uint64
@@ -55,6 +57,8 @@ type HttpStatsSnapshot struct {
 
 	RequestDialErrors   uint64
 	RequestsNotReplayed uint64
+	RequestTimeouts     uint64
+	RequestsUnsendable  uint64
 	ResponsesAborted    uint64
 	BodiesTooLarge      uint64
 	UpgradeErrors       uint64
@@ -76,6 +80,8 @@ func (self *HttpStats) Snapshot() HttpStatsSnapshot {
 
 		RequestDialErrors:   self.RequestDialErrors.Load(),
 		RequestsNotReplayed: self.RequestsNotReplayed.Load(),
+		RequestTimeouts:     self.RequestTimeouts.Load(),
+		RequestsUnsendable:  self.RequestsUnsendable.Load(),
 		ResponsesAborted:    self.ResponsesAborted.Load(),
 		BodiesTooLarge:      self.BodiesTooLarge.Load(),
 		UpgradeErrors:       self.UpgradeErrors.Load(),

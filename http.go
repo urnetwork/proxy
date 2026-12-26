@@ -643,6 +643,11 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 		return outcome
 	}
 
+	// The retries end with the connect budget, as a CONNECT's do. A client that
+	// stays connected would otherwise hold its request for as long as it stays.
+	// An attempt already under way is not cut short: it has its own bounds.
+	attemptsEndTime := time.Now().Add(self.proxyConnectBudget())
+
 	var response *http.Response
 	for {
 		dialFailed.Store(false)
@@ -670,6 +675,15 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if !dialFailed.Load() && !dialed.Load() && handleCtx.Err() == nil {
+			// The transport refused the request itself, before any dial: it has no
+			// absolute url, or a scheme this proxy does not speak. Every retry
+			// would be refused alike.
+			self.stats.RequestsUnsendable.Add(1)
+			self.reportDialOutcome(r, failedOutcome(err))
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if !dialFailed.Load() && !isReplayable(r) {
 			self.stats.RequestsNotReplayed.Add(1)
 			// a request dialed and sent ended its dial phase dialed, whatever
@@ -692,6 +706,20 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		case <-reconnect.After():
+		}
+		if !time.Now().Before(attemptsEndTime) {
+			self.stats.RequestTimeouts.Add(1)
+			if dialed.Load() {
+				self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
+			} else {
+				outcome := failedOutcome(err)
+				if outcome.End == DialEndFailed {
+					outcome.End = DialEndTimeout
+				}
+				self.reportDialOutcome(r, outcome)
+			}
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			return
 		}
 	}
 	self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
