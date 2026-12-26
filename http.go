@@ -477,7 +477,7 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 	// upstream — retrying forever and leaking this goroutine and the client fd.
 	watch := watchClientClose(handleCtx, handleCancel, conn)
 	defer func() {
-		// A dial panic or Goexit still owns the already-started client reader.
+		// A dial's Goexit still owns the already-started client reader.
 		handleCancel()
 		watch.stop()
 	}()
@@ -494,7 +494,14 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 	backoff := self.proxyConnectTimeout()
 	for {
 		reconnect := connect.NewPacedReconnect(backoff)
-		proxyConn, err = self.connectDial(dialCtx, r, "tcp", r.URL.Host)
+		// a panic in the dial ends this attempt, as for a forwarded request.
+		// Unwound past here it closes the connection, which net/http no longer
+		// answers for, with no status.
+		proxyConn, err = connect.HandleError2(func() (net.Conn, error) {
+			return self.connectDial(dialCtx, r, "tcp", r.URL.Host)
+		}, func() (net.Conn, error) {
+			return nil, errors.New("Unexpected error")
+		})
 		if err == nil {
 			break
 		}

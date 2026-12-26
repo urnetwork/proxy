@@ -1,8 +1,9 @@
-// Forces an abnormal connect dial exit while its client-close reader is still owned.
+// Forces an abnormal connect dial end while its client-close reader is still owned.
 package proxy
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,8 @@ func (self *ownershipReadTailConn) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// A callback panic must still join the read worker that began before the dial.
+// A CONNECT whose dials all panic is answered, and must still join the read
+// worker that began before the dial.
 func TestServeOwnershipConnectPanicJoinsClientWatch(t *testing.T) {
 	ownershipConnectAbnormalWatch(t, false)
 }
@@ -40,7 +42,7 @@ func TestServeOwnershipConnectGoexitJoinsClientWatch(t *testing.T) {
 	ownershipConnectAbnormalWatch(t, true)
 }
 
-// Both abnormal exits must retain the client reader through its provider tail.
+// Both abnormal ends must retain the client reader through its provider tail.
 func ownershipConnectAbnormalWatch(t *testing.T, goexit bool) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
@@ -57,11 +59,13 @@ func ownershipConnectAbnormalWatch(t *testing.T, goexit bool) {
 		}
 		request := httptest.NewRequest(http.MethodConnect, "http://panic-owner.example:443", nil)
 		writer := &ownershipHijackWriter{ResponseRecorder: httptest.NewRecorder(), conn: conn}
+		// a panicking dial's CONNECT is answered: read it, as a client does
+		go io.Copy(io.Discard, clientConn)
 		done := make(chan error, 1)
 		go func() {
 			defer func() {
-				if value := recover(); !goexit && value != "synthetic dial panic" {
-					t.Errorf("unexpected panic value: %v", value)
+				if value := recover(); value != nil {
+					t.Errorf("a dial's panic left the handler: %v", value)
 				}
 				done <- nil
 			}()
