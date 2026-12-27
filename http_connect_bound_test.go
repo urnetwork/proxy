@@ -185,6 +185,117 @@ func TestConnectTransientFailureBacksOffThenAnswers504(t *testing.T) {
 	})
 }
 
+// lateTimerContext is a context whose deadline passes before its timer runs:
+// Err and Done report the end only once expire is called.
+type lateTimerContext struct {
+	context.Context
+	deadline time.Time
+	expired  chan struct{}
+}
+
+func (self *lateTimerContext) Deadline() (time.Time, bool) {
+	return self.deadline, true
+}
+
+func (self *lateTimerContext) Done() <-chan struct{} {
+	return self.expired
+}
+
+func (self *lateTimerContext) Err() error {
+	select {
+	case <-self.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (self *lateTimerContext) expire() {
+	close(self.expired)
+}
+
+// An attempt that ends at the budget's deadline is the last one, also when the
+// budget's own timer has not run yet. The tunnel bounds its dial with a timer
+// of its own, as long as the budget. The loop asked only the context, which
+// still reported no error, and dialed once more past the deadline: that
+// attempt failed at its first step, and the timeout was reported with the
+// failure of that step instead of the dial that used the time.
+func TestConnectDoesNotDialPastItsDeadline(t *testing.T) {
+	connect.MessagePoolCounts()
+	synctest.Test(t, func(t *testing.T) {
+		settings := testHttpSettings()
+		settings.ProxyConnectBudget = 30 * time.Second
+
+		start := time.Now()
+		// the request's own deadline is the earlier one, so the dial context
+		// takes it over, and with it the timer that runs 10 ms late
+		budget := settings.ProxyConnectBudget - time.Second
+		ctx := &lateTimerContext{
+			Context:  context.Background(),
+			deadline: start.Add(budget),
+			expired:  make(chan struct{}),
+		}
+		time.AfterFunc(budget+10*time.Millisecond, ctx.expire)
+
+		dialTimeout := errors.New("the dial's own timeout")
+		var attemptLock sync.Mutex
+		attempts := []time.Duration{}
+		recorder := &dialOutcomeRecorder{}
+		proxy := NewHttpProxy(settings)
+		proxy.ReportDialOutcome = func(r *http.Request, outcome DialOutcome) {
+			recorder.record("tcp", outcome)
+		}
+		proxy.ConnectDialContextWithRequest = func(ctx context.Context, r *http.Request, network string, addr string) (net.Conn, error) {
+			attemptLock.Lock()
+			attempts = append(attempts, time.Since(start))
+			attemptCount := len(attempts)
+			attemptLock.Unlock()
+			if 1 < attemptCount {
+				return nil, errors.New("the first step of a dial past the deadline")
+			}
+			time.Sleep(budget)
+			return nil, dialTimeout
+		}
+
+		client, peer := net.Pipe()
+		handlerDone := make(chan struct{})
+		go func() {
+			defer close(handlerDone)
+			proxy.ServeHTTP(
+				&httpDialTestHijacker{ResponseRecorder: httptest.NewRecorder(), conn: client},
+				httptest.NewRequest(http.MethodConnect, "https://silent.test:443", nil).WithContext(ctx),
+			)
+		}()
+		defer func() {
+			peer.Close()
+			<-handlerDone
+		}()
+
+		peer.SetReadDeadline(start.Add(time.Minute))
+		response, err := http.ReadResponse(bufio.NewReader(peer), &http.Request{Method: http.MethodConnect})
+		elapsed := time.Since(start)
+		// first of all, whether or not an answer came
+		attemptLock.Lock()
+		defer attemptLock.Unlock()
+		if want := []time.Duration{0}; !slices.Equal(attempts, want) {
+			t.Errorf("attempts at %v, want %v: dialed again past the deadline", attempts, want)
+		}
+		if err != nil {
+			t.Fatalf("the CONNECT was not answered: %v", err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusGatewayTimeout {
+			t.Errorf("status = %d, want 504", response.StatusCode)
+		}
+		if elapsed != budget {
+			t.Errorf("answered after %s, want the %s budget", elapsed, budget)
+		}
+		if ends := recorder.ends(); len(ends) != 1 || ends[0] != DialEndTimeout || !errors.Is(recorder.last().Err, dialTimeout) {
+			t.Errorf("outcomes %v (last %+v), want one timeout with the dial's own error", ends, recorder.last())
+		}
+	})
+}
+
 // The backoff doubles up to its cap: a 30-second budget holds attempts at
 // 0, 1, 3, 7, 15 and 23 seconds and is answered at 30.
 func TestConnectBackoffIsCapped(t *testing.T) {

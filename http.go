@@ -259,6 +259,18 @@ func (self *HttpProxy) proxyConnectBudget() time.Duration {
 	return self.settings.ProxyConnectBudget
 }
 
+// budgetSpent reports whether a CONNECT's dial context has ended or its
+// deadline has passed. An attempt with a timer of its own over the same time
+// can end first, before the context's timer has run: the context then still
+// reports no error, and the clock decides.
+func budgetSpent(dialCtx context.Context) bool {
+	if dialCtx.Err() != nil {
+		return true
+	}
+	deadline, bounded := dialCtx.Deadline()
+	return bounded && !time.Now().Before(deadline)
+}
+
 // Listens for plain http; the serving scope owns the listener until hard shutdown.
 func (self *HttpProxy) ListenAndServe(ctx context.Context, network string, addr string) error {
 	listenConfig := net.ListenConfig{}
@@ -477,7 +489,7 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 	// upstream — retrying forever and leaking this goroutine and the client fd.
 	watch := watchClientClose(handleCtx, handleCancel, conn)
 	defer func() {
-		// A dial panic or Goexit still owns the already-started client reader.
+		// A dial's Goexit still owns the already-started client reader.
 		handleCancel()
 		watch.stop()
 	}()
@@ -494,7 +506,14 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 	backoff := self.proxyConnectTimeout()
 	for {
 		reconnect := connect.NewPacedReconnect(backoff)
-		proxyConn, err = self.connectDial(dialCtx, r, "tcp", r.URL.Host)
+		// a panic in the dial ends this attempt, as for a forwarded request.
+		// Unwound past here it closes the connection, which net/http no longer
+		// answers for, with no status.
+		proxyConn, err = connect.HandleError2(func() (net.Conn, error) {
+			return self.connectDial(dialCtx, r, "tcp", r.URL.Host)
+		}, func() (net.Conn, error) {
+			return nil, errors.New("Unexpected error")
+		})
 		if err == nil {
 			break
 		}
@@ -514,7 +533,7 @@ func (self *HttpProxy) handleHttps(w http.ResponseWriter, r *http.Request) {
 		}
 		// checked after the wait: an attempt that ended with the budget also
 		// finds its backoff elapsed, and must not dial again
-		if dialCtx.Err() != nil {
+		if budgetSpent(dialCtx) {
 			watch.stop()
 			if handleCtx.Err() != nil {
 				// the client dropped the CONNECT, or the proxy is shutting down
@@ -624,6 +643,11 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 		return outcome
 	}
 
+	// The retries end with the connect budget, as a CONNECT's do. A client that
+	// stays connected would otherwise hold its request for as long as it stays.
+	// An attempt already under way is not cut short: it has its own bounds.
+	attemptsEndTime := time.Now().Add(self.proxyConnectBudget())
+
 	var response *http.Response
 	for {
 		dialFailed.Store(false)
@@ -651,6 +675,15 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if !dialFailed.Load() && !dialed.Load() && handleCtx.Err() == nil {
+			// The transport refused the request itself, before any dial: it has no
+			// absolute url, or a scheme this proxy does not speak. Every retry
+			// would be refused alike.
+			self.stats.RequestsUnsendable.Add(1)
+			self.reportDialOutcome(r, failedOutcome(err))
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		if !dialFailed.Load() && !isReplayable(r) {
 			self.stats.RequestsNotReplayed.Add(1)
 			// a request dialed and sent ended its dial phase dialed, whatever
@@ -673,6 +706,20 @@ func (self *HttpProxy) handleHttp(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		case <-reconnect.After():
+		}
+		if !time.Now().Before(attemptsEndTime) {
+			self.stats.RequestTimeouts.Add(1)
+			if dialed.Load() {
+				self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
+			} else {
+				outcome := failedOutcome(err)
+				if outcome.End == DialEndFailed {
+					outcome.End = DialEndTimeout
+				}
+				self.reportDialOutcome(r, outcome)
+			}
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+			return
 		}
 	}
 	self.reportDialOutcome(r, DialOutcome{End: DialEndDialed})
