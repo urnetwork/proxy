@@ -215,8 +215,7 @@ Options:
 			"socks5",
 			"0.0.0",
 			&clientID,
-			// connect.DefaultClientSettingsNoNetworkEvents,
-			connect.DefaultClientSettings,
+			newClientSettingsGenerator(),
 			connect.DefaultApiMultiClientGeneratorSettings(),
 		)
 
@@ -325,6 +324,24 @@ Options:
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+// The most that the messages of all apps to all exits may take while no exit has
+// confirmed them: what is under way, and what an upload has waiting. Any number of apps
+// may connect, and each sends some data at once, so without a limit the memory would
+// grow with their number. It is several times what the windows of all exits hold at
+// first, so that they can grow with a fast line.
+const unconfirmedMessageByteCount = connect.ByteCount(64 * 1024 * 1024)
+
+// newClientSettingsGenerator returns the function that makes the settings of each exit's
+// client: the defaults, with one memory limit for unconfirmed messages that all share.
+func newClientSettingsGenerator() func() *connect.ClientSettings {
+	budget := connect.NewTransferMemoryBudget(unconfirmedMessageByteCount)
+	return func() *connect.ClientSettings {
+		settings := connect.DefaultClientSettings()
+		settings.SendBufferSettings.ResendQueueBudget = budget
+		return settings
 	}
 }
 
