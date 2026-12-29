@@ -765,9 +765,7 @@ func (self *OpenVpnProxy) runMaintenance() {
 		now := time.Now()
 		for _, session := range self.sessionList() {
 			// one session's fault ends that session, not the bridge
-			connect.HandleError(func() { session.tick(now) }, func(err error) {
-				session.close("maintenance panic")
-			})
+			connect.HandleError(func() { session.tick(now) }, session.fail)
 		}
 		if time.Minute <= now.Sub(lastSourceSweep) {
 			lastSourceSweep = now
@@ -812,9 +810,10 @@ func (self *OpenVpnProxy) receiveUdpAlone(conn *net.UDPConn, packet []byte, addr
 		if r := recover(); r != nil {
 			// raised again only for HandleError's record of where it happened
 			connect.HandleError(func() { panic(r) })
-			self.failures.Add(1)
 			if session := self.udpSession(packet, addr); session != nil {
-				session.close("failure")
+				session.fail()
+			} else {
+				self.failures.Add(1)
 			}
 		}
 	}()
@@ -899,7 +898,7 @@ func (self *OpenVpnProxy) float(session *ovpnSession, transport *ovpnUdpTranspor
 	}
 	if other := self.udpSessions[addr]; other != nil && other != session {
 		// another session held the address; the authenticated client wins
-		self.workers.Go(func() { other.close("address taken") })
+		self.workers.Go(func() { connect.HandleError(func() { other.close("address taken") }) })
 	}
 	self.udpSessions[addr] = session
 	transport.addr.Store(&addr)
@@ -1134,10 +1133,7 @@ func (self *ovpnSession) start() {
 
 // Runs one key's negotiation, whose failure ends its session alone.
 func (self *ovpnSession) runKeyStateAlone(keyState *ovpnKeyState) {
-	connect.HandleError(func() { self.runKeyState(keyState) }, func() {
-		self.proxy.failures.Add(1)
-		self.close("failure")
-	})
+	connect.HandleError(func() { self.runKeyState(keyState) }, self.fail)
 }
 
 func (self *ovpnSession) isClosed() bool {
@@ -1160,9 +1156,14 @@ func (self *OpenVpnProxy) sessionEstablished(session *ovpnSession, replaced *ovp
 }
 
 func (self *OpenVpnProxy) sessionClosed(session *ovpnSession, tunnel *ovpnTunnel, reason string) {
+	// deferred: a tunnel whose release fails leaves nothing of the session behind
+	defer self.forgetSession(session)
 	if tunnel != nil {
 		self.releaseTunnel(tunnel)
 	}
+}
+
+func (self *OpenVpnProxy) forgetSession(session *ovpnSession) {
 	self.stateLock.Lock()
 	defer self.stateLock.Unlock()
 	delete(self.sessions, session)
@@ -1318,7 +1319,7 @@ func (self *OpenVpnProxy) openTunnel(session *ovpnSession) (*ovpnTunnel, error) 
 		receive:    make(chan []byte, self.settings.ReceiveSequenceSize),
 		done:       make(chan struct{}),
 	}
-	self.workers.Go(func() { connect.HandleError(tunnel.run) })
+	self.workers.Go(func() { connect.HandleError(tunnel.run, session.fail) })
 	return tunnel, nil
 }
 
@@ -1339,7 +1340,7 @@ func (self *ovpnTunnel) currentTun(now time.Time, packet []byte) WgTun {
 	}
 	if !self.opening && !now.Before(self.retryAfter) {
 		self.opening = true
-		self.proxy.workers.Go(func() { connect.HandleError(self.openDevice) })
+		self.proxy.workers.Go(func() { connect.HandleError(self.openDevice, self.session.fail) })
 	}
 	return nil
 }

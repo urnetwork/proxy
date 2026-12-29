@@ -7,9 +7,12 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/urnetwork/connect"
 )
 
 // The dial of an association's first datagram fails by unwinding, on the goroutine
@@ -59,6 +62,18 @@ func TestAssociateFailureStaysItsOwn(t *testing.T) {
 	}
 }
 
+// Whether the bridge answers a new client. A busy machine may take longer over one
+// answer than ovpnTestAnswered waits, so some clients try.
+func ovpnTestAnswersNext(t *testing.T, bridge *ovpnTestBridge, profile *OpenVpnIssuedProfile) bool {
+	t.Helper()
+	for i := range byte(8) {
+		if ovpnTestAnswered(t, bridge.udpPort, ovpnTestReset(t, profile, ovpnSessionId{0xf0, i})) {
+			return true
+		}
+	}
+	return false
+}
+
 // One udp loop reads every client's packets. A packet whose handling fails ends its
 // own session, and the loop answers the next client.
 func TestOpenVpnPacketFailureEndsItsSessionAlone(t *testing.T) {
@@ -100,11 +115,89 @@ func TestOpenVpnPacketFailureEndsItsSessionAlone(t *testing.T) {
 	if bridge.proxy.ctx.Err() != nil {
 		t.Fatal("one packet's failure ended the bridge")
 	}
-	if !ovpnTestAnswered(t, bridge.udpPort, ovpnTestReset(t, profile, ovpnSessionId{1})) {
+	if !ovpnTestAnswersNext(t, bridge, profile) {
 		t.Fatal("the next client got no answer")
 	}
 	if failures := bridge.proxy.Stats().Failures; failures != 1 {
 		t.Fatalf("%d failures, want one", failures)
+	}
+}
+
+// A failure while a session's lock is held gives the lock back: the session closes,
+// its next packet costs the loop nothing, and the next client is answered.
+func TestOpenVpnFailureLeavesNoSessionLocked(t *testing.T) {
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	for _, c := range []struct {
+		name string
+		fail func(session *ovpnSession)
+	}{
+		// a session established without its data key
+		{name: "establish", fail: func(session *ovpnSession) {
+			_, _ = session.establish(&ovpnPeerInfo{}, nil)
+		}},
+		// one ended while a key is without its connection
+		{name: "end", fail: func(session *ovpnSession) {
+			func() {
+				session.lock.Lock()
+				defer session.lock.Unlock()
+				session.keyStates[7] = &ovpnKeyState{session: session, keyId: 7, created: time.Now()}
+			}()
+			session.end("", "removed")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+			profile := bridge.addProfile(t, pki, OpenVpnTransportUdp, "proxy-failure", newOvpnTestTun())
+			conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: bridge.udpPort})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			reset := ovpnTestReset(t, profile, ovpnSessionId{1})
+			if _, err := conn.Write(reset); err != nil {
+				t.Fatal(err)
+			}
+			conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+			if _, err := conn.Read(make([]byte, 2048)); err != nil {
+				t.Fatalf("the session's reset was not answered: %v", err)
+			}
+			sessions := bridge.proxy.sessionList()
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions, want one", len(sessions))
+			}
+			session := sessions[0]
+
+			failed := make(chan struct{})
+			go func() {
+				defer close(failed)
+				connect.HandleError(func() { c.fail(session) }, session.fail)
+			}()
+			select {
+			case <-failed:
+			case <-time.After(10 * time.Second):
+				// for the bridge's close
+				session.lock.Unlock()
+				t.Fatal("the failure left its session locked")
+			}
+			if !session.isClosed() || session.ctx.Err() == nil {
+				t.Fatal("the failed session was not ended")
+			}
+			if failures := bridge.proxy.Stats().Failures; failures != 1 {
+				t.Fatalf("%d failures, want one", failures)
+			}
+			if _, err := conn.Write(reset); err != nil {
+				t.Fatal(err)
+			}
+			if !ovpnTestAnswersNext(t, bridge, profile) {
+				t.Fatal("the next client got no answer")
+			}
+			for deadline := time.Now().Add(30 * time.Second); slices.Contains(bridge.proxy.sessionList(), session); {
+				if deadline.Before(time.Now()) {
+					t.Fatal("the bridge still holds the failed session")
+				}
+				time.Sleep(time.Millisecond)
+			}
+		})
 	}
 }
 
