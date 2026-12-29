@@ -600,7 +600,7 @@ func (self *ovpnSession) receiveControl(packet []byte, now time.Time) error {
 			keyState.reliable.queue(ovpnOpSoftResetV1, nil)
 			self.latestKeyId = keyId
 			self.proxy.renegotiations.Add(1)
-			self.proxy.workers.Go(func() { self.runKeyState(keyState) })
+			self.proxy.workers.Go(func() { self.runKeyStateAlone(keyState) })
 		}
 	case ovpnOpControlV1, ovpnOpAckV1, ovpnOpControlWkcV1:
 		if keyState == nil {

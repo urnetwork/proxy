@@ -210,6 +210,9 @@ type OpenVpnStats struct {
 	Revoked        uint64
 	Replaced       uint64
 	Refusals       map[string]uint64
+	// failures of this program that ended one session, or dropped one packet of
+	// none, and nothing else
+	Failures uint64
 	// TLS handshakes by key exchange group (X25519MLKEM768, X25519) and by
 	// TLS 1.3 suite: what the clients in use can do
 	KeyExchanges      map[string]uint64
@@ -269,6 +272,7 @@ type OpenVpnProxy struct {
 	clientExits       atomic.Uint64
 	revoked           atomic.Uint64
 	replaced          atomic.Uint64
+	failures          atomic.Uint64
 	packetsToClient   atomic.Uint64
 	packetsFromClient atomic.Uint64
 	packetsToTunnel   atomic.Uint64
@@ -646,6 +650,7 @@ func (self *OpenVpnProxy) Stats() OpenVpnStats {
 		ClientExits:       self.clientExits.Load(),
 		Revoked:           self.revoked.Load(),
 		Replaced:          self.replaced.Load(),
+		Failures:          self.failures.Load(),
 		Refusals:          map[string]uint64{},
 		PacketsToClient:   self.packetsToClient.Load(),
 		PacketsFromClient: self.packetsFromClient.Load(),
@@ -795,8 +800,38 @@ func (self *OpenVpnProxy) serveUdp(conn *net.UDPConn) {
 			continue
 		}
 		addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-		self.receiveUdp(conn, buf[:n], addr, time.Now())
+		self.receiveUdpAlone(conn, buf[:n], addr, time.Now())
 	}
+}
+
+// Handles one packet of the loop that reads every client's. A failure ends the
+// packet's own session, which it may have left half done; a packet of no session
+// is dropped, as every stranger's is until it proves itself.
+func (self *OpenVpnProxy) receiveUdpAlone(conn *net.UDPConn, packet []byte, addr netip.AddrPort, now time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			// raised again only for HandleError's record of where it happened
+			connect.HandleError(func() { panic(r) })
+			self.failures.Add(1)
+			if session := self.udpSession(packet, addr); session != nil {
+				session.close("failure")
+			}
+		}
+	}()
+	self.receiveUdp(conn, packet, addr, now)
+}
+
+// The session a udp packet belongs to, nil for none.
+func (self *OpenVpnProxy) udpSession(packet []byte, addr netip.AddrPort) *ovpnSession {
+	self.stateLock.RLock()
+	defer self.stateLock.RUnlock()
+	if ovpnOpcode(packet[0]) == ovpnOpDataV2 {
+		if peerId, ok := ovpnDataV2PeerId(packet); ok {
+			return self.peerSessions[peerId]
+		}
+		return nil
+	}
+	return self.udpSessions[addr]
 }
 
 func (self *OpenVpnProxy) receiveUdp(conn *net.UDPConn, packet []byte, addr netip.AddrPort, now time.Time) {
@@ -879,7 +914,9 @@ func (self *OpenVpnProxy) acceptTcp(listener net.Listener) {
 			}
 			continue
 		}
-		self.workers.Go(func() { connect.HandleError(func() { self.serveTcp(conn) }) })
+		self.workers.Go(func() {
+			connect.HandleError(func() { self.serveTcp(conn) }, func() { self.failures.Add(1) })
+		})
 	}
 }
 
@@ -1087,11 +1124,20 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 // Starts a new session's first key and sends the server's reset.
 func (self *ovpnSession) start() {
 	self.proxy.workers.Go(func() {
-		connect.HandleError(func() { self.runKeyState(self.keyStates[0]) }, func(err error) { self.close("panic") })
+		self.runKeyStateAlone(self.keyStates[0])
 	})
 	self.lock.Lock()
+	// deferred: a failure here is contained by a caller that closes the session
+	defer self.lock.Unlock()
 	self.flushWithLock(time.Now())
-	self.lock.Unlock()
+}
+
+// Runs one key's negotiation, whose failure ends its session alone.
+func (self *ovpnSession) runKeyStateAlone(keyState *ovpnKeyState) {
+	connect.HandleError(func() { self.runKeyState(keyState) }, func() {
+		self.proxy.failures.Add(1)
+		self.close("failure")
+	})
 }
 
 func (self *ovpnSession) isClosed() bool {
