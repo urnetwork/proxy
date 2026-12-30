@@ -206,3 +206,17 @@ func TestReadmeDocumentsAddrDefault(t *testing.T) {
 		t.Fatalf("README --addr line = %q, still documents the old wildcard default", addrLine)
 	}
 }
+
+// The clients of all exits share one memory limit for unconfirmed messages, however many
+// there are.
+func TestClientsOfAllExitsShareTheirMemoryLimit(t *testing.T) {
+	generate := newClientSettingsGenerator()
+	first, second := generate(), generate()
+	budget := first.SendBufferSettings.ResendQueueBudget
+	if budget == nil || budget != second.SendBufferSettings.ResendQueueBudget {
+		t.Fatal("the clients of two exits have no memory limit in common")
+	}
+	if total := budget.TotalByteCount(); total != unconfirmedMessageByteCount {
+		t.Errorf("the limit is %d bytes, want %d", total, unconfirmedMessageByteCount)
+	}
+}
