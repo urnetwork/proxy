@@ -600,7 +600,7 @@ func (self *ovpnSession) receiveControl(packet []byte, now time.Time) error {
 			keyState.reliable.queue(ovpnOpSoftResetV1, nil)
 			self.latestKeyId = keyId
 			self.proxy.renegotiations.Add(1)
-			self.proxy.workers.Go(func() { self.runKeyState(keyState) })
+			self.proxy.workers.Go(func() { self.runKeyStateAlone(keyState) })
 		}
 	case ovpnOpControlV1, ovpnOpAckV1, ovpnOpControlWkcV1:
 		if keyState == nil {
@@ -855,22 +855,27 @@ func (self *ovpnSession) negotiateKey(keyState *ovpnKeyState) error {
 // renegotiation, end) tells the client the end's message instead, keeps the
 // end's reason, and counts no refusal.
 func (self *ovpnSession) refuse(tlsConn *tls.Conn, refusal *ovpnRefusal) error {
-	self.lock.Lock()
-	message := self.endMessage
-	self.endMessage = ""
-	held := message != ""
-	if !held {
-		message = "AUTH_FAILED," + refusal.reason
-	}
-	if !self.ending {
-		self.endReason = refusal.metric
-	}
-	reason := self.endReason
-	tunnel := self.tunnel
-	self.tunnel = nil
-	self.ending = true
-	self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
-	self.lock.Unlock()
+	var message, reason string
+	var held bool
+	var tunnel *ovpnTunnel
+	func() {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		message = self.endMessage
+		self.endMessage = ""
+		held = message != ""
+		if !held {
+			message = "AUTH_FAILED," + refusal.reason
+		}
+		if !self.ending {
+			self.endReason = refusal.metric
+		}
+		reason = self.endReason
+		tunnel = self.tunnel
+		self.tunnel = nil
+		self.ending = true
+		self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
+	}()
 	if !held {
 		self.proxy.countRefusal(refusal.metric)
 	}
@@ -896,16 +901,18 @@ func (self *ovpnKeyState) isDone() bool {
 // session lingers from here.
 func (self *ovpnKeyState) setDone(tlsConn *tls.Conn) {
 	session := self.session
-	session.lock.Lock()
-	self.done = true
-	self.tls = tlsConn
 	var message string
-	if !session.closed && session.endMessage != "" && self.keyId == session.latestKeyId {
-		message = session.endMessage
-		session.endMessage = ""
-		session.closeAfter = time.Now().Add(session.proxy.settings.EndLinger)
-	}
-	session.lock.Unlock()
+	func() {
+		session.lock.Lock()
+		defer session.lock.Unlock()
+		self.done = true
+		self.tls = tlsConn
+		if !session.closed && session.endMessage != "" && self.keyId == session.latestKeyId {
+			message = session.endMessage
+			session.endMessage = ""
+			session.closeAfter = time.Now().Add(session.proxy.settings.EndLinger)
+		}
+	}()
 	if message != "" {
 		_, _ = tlsConn.Write(ovpnControlString(message))
 	}
@@ -942,27 +949,40 @@ func (self *ovpnSession) claimProxyWithLock() (*ovpnSession, bool) {
 }
 
 // Opens the session's tunnel with its first data key and returns the push
-// reply that tells the client its address and settings.
+// reply that tells the client its address and settings. A tunnel the session does
+// not take, also after a failure, is released.
 func (self *ovpnSession) establish(peerInfo *ovpnPeerInfo, dataKey *ovpnDataKey) (string, error) {
 	tunnel, err := self.proxy.openTunnel(self)
 	if err != nil {
 		return "", err
 	}
+	taken := false
+	defer func() {
+		if !taken {
+			self.proxy.releaseTunnel(tunnel)
+		}
+	}()
 	pushReply := ovpnPushReply(self.proxy.settings, tunnel, self.peerId, peerInfo)
-	self.lock.Lock()
-	replaced, ok := self.claimProxyWithLock()
-	if !ok {
-		self.lock.Unlock()
-		self.proxy.releaseTunnel(tunnel)
+	var replaced *ovpnSession
+	func() {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		previous, ok := self.claimProxyWithLock()
+		if !ok {
+			return
+		}
+		self.peerInfo = peerInfo
+		self.pushReply = pushReply
+		self.lastPrimaryKeyTime = dataKey.created
+		self.dataKeys.Store(&ovpnDataKeys{primary: dataKey})
+		self.established = true
+		self.tunnel = tunnel
+		taken = true
+		replaced = previous
+	}()
+	if !taken {
 		return "", errOvpnSessionClosed
 	}
-	self.peerInfo = peerInfo
-	self.pushReply = pushReply
-	self.tunnel = tunnel
-	self.established = true
-	self.lastPrimaryKeyTime = dataKey.created
-	self.dataKeys.Store(&ovpnDataKeys{primary: dataKey})
-	self.lock.Unlock()
 	self.proxy.sessionEstablished(self, replaced)
 	tunnel.currentTun(time.Now(), nil)
 	return pushReply, nil
@@ -1126,30 +1146,31 @@ func (self *ovpnSession) tick(now time.Time) {
 // does not keep a first handshake going. The first end's message and reason
 // stand.
 func (self *ovpnSession) end(message string, reason string) {
-	self.lock.Lock()
-	if self.closed || self.ending {
-		self.lock.Unlock()
-		return
-	}
-	keyState := self.keyStates[self.latestKeyId]
-	if message == "" || keyState == nil || !(keyState.done || self.established) {
-		self.closeWithLock(reason)
-		self.lock.Unlock()
-		return
-	}
-	tunnel := self.tunnel
-	self.tunnel = nil
-	self.ending = true
-	self.endReason = reason
+	var tunnel *ovpnTunnel
 	var tlsConn *tls.Conn
-	if keyState.done {
-		tlsConn = keyState.tls
-		self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
-	} else {
-		self.endMessage = message
-		self.closeAfter = keyState.created.Add(self.proxy.settings.HandshakeTimeout)
-	}
-	self.lock.Unlock()
+	func() {
+		self.lock.Lock()
+		defer self.lock.Unlock()
+		if self.closed || self.ending {
+			return
+		}
+		keyState := self.keyStates[self.latestKeyId]
+		if message == "" || keyState == nil || !(keyState.done || self.established) {
+			self.closeWithLock(reason)
+			return
+		}
+		tunnel = self.tunnel
+		self.tunnel = nil
+		self.ending = true
+		self.endReason = reason
+		if keyState.done {
+			tlsConn = keyState.tls
+			self.closeAfter = time.Now().Add(self.proxy.settings.EndLinger)
+		} else {
+			self.endMessage = message
+			self.closeAfter = keyState.created.Add(self.proxy.settings.HandshakeTimeout)
+		}
+	}()
 	if tunnel != nil {
 		self.proxy.releaseTunnel(tunnel)
 	}
@@ -1170,13 +1191,22 @@ func (self *ovpnSession) closeWithLock(reason string) {
 	}
 	self.closed = true
 	self.endMessage = ""
-	for _, keyState := range self.keyStates {
-		keyState.control.Close()
-	}
 	tunnel := self.tunnel
 	self.tunnel = nil
 	self.cancel()
-	self.proxy.workers.Go(func() { self.proxy.sessionClosed(self, tunnel, reason) })
+	self.proxy.workers.Go(func() {
+		connect.HandleError(func() { self.proxy.sessionClosed(self, tunnel, reason) })
+	})
+	// last, since the bridge forgets the session whatever a key's state is
+	for _, keyState := range self.keyStates {
+		keyState.control.Close()
+	}
+}
+
+// Ends the session alone after a failure of this program in its own work.
+func (self *ovpnSession) fail() {
+	self.proxy.failures.Add(1)
+	self.close("failure")
 }
 
 // Reads client key method 2 messages (OpenVPN ssl.c key_method_2_read).

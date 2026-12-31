@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/urnetwork/connect"
 )
 
 // The associate relay carries datagrams up to SocksProxySettings.MaxDatagramSize (4kib by
@@ -205,7 +207,9 @@ func (self *socksServer) serveAssociate(ctx context.Context, conn net.Conn, req 
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
-		a.runClientToTarget()
+		// a failure ends this association alone: the canceled context ends the
+		// control read below, and so its connection
+		connect.HandleError(a.runClientToTarget, a.countFailure, cancel)
 	}()
 
 	// Unblock the control read when the association context is canceled
@@ -374,9 +378,14 @@ func (a *association) openFlow(key string, dst *AddrSpec, client *net.UDPAddr) *
 
 	go func() {
 		defer a.wg.Done()
-		a.runTargetToClient(f)
+		// a failure ends this flow alone
+		connect.HandleError(func() { a.runTargetToClient(f) }, a.countFailure)
 	}()
 	return f
+}
+
+func (a *association) countFailure() {
+	a.stats.ServeFailures.Add(1)
 }
 
 // runTargetToClient reads destination replies and writes them back to the
