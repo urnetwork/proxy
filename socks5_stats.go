@@ -23,6 +23,10 @@ type SocksStats struct {
 	ConnectDialErrors  atomic.Uint64
 	ConnectClientsGone atomic.Uint64 // the client left, or the proxy shut down, while its CONNECT dialed
 
+	// a failure of this program ended one connection, one association or one of
+	// its flows, and nothing else
+	ServeFailures atomic.Uint64
+
 	// ASSOCIATE, client -> destination
 	AssociateOversizeDatagrams  atomic.Uint64 // over MaxDatagramSize: dropped, never truncated
 	AssociateMalformedDatagrams atomic.Uint64 // unparseable, or fragmented (FRAG != 0)
@@ -46,6 +50,8 @@ type SocksStatsSnapshot struct {
 	ConnectDialErrors  uint64
 	ConnectClientsGone uint64
 
+	ServeFailures uint64
+
 	AssociateOversizeDatagrams  uint64
 	AssociateMalformedDatagrams uint64
 	AssociateForeignDatagrams   uint64
@@ -65,6 +71,8 @@ func (self *SocksStats) Snapshot() SocksStatsSnapshot {
 	return SocksStatsSnapshot{
 		ConnectDialErrors:  self.ConnectDialErrors.Load(),
 		ConnectClientsGone: self.ConnectClientsGone.Load(),
+
+		ServeFailures: self.ServeFailures.Load(),
 
 		AssociateOversizeDatagrams:  self.AssociateOversizeDatagrams.Load(),
 		AssociateMalformedDatagrams: self.AssociateMalformedDatagrams.Load(),

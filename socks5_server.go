@@ -104,7 +104,7 @@ func (self *socksServer) serve(ctx context.Context, l net.Listener) error {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			sharedRelay.run(runCtx)
+			connect.HandleError(func() { sharedRelay.run(runCtx) }, func() { self.stats.ServeFailures.Add(1) })
 		}()
 	}
 
@@ -173,6 +173,7 @@ func (s *socksServer) serveConn(ctx context.Context, conn net.Conn, sharedRelay 
 	}()
 	defer func() {
 		if r := recover(); r != nil {
+			s.stats.ServeFailures.Add(1)
 			s.logger().Errorf("[socks]panic serving a connection: %v", r)
 			err = fmt.Errorf("socks5: panic: %v", r)
 		}
