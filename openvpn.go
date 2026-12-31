@@ -1122,12 +1122,13 @@ func (self *OpenVpnProxy) acceptReset(packet []byte, transport ovpnTransport, no
 
 // Starts a new session's first key and sends the server's reset.
 func (self *ovpnSession) start() {
-	self.proxy.workers.Go(func() {
-		self.runKeyStateAlone(self.keyStates[0])
-	})
 	self.lock.Lock()
 	// deferred: a failure here is contained by a caller that closes the session
 	defer self.lock.Unlock()
+	keyState := self.keyStates[0]
+	self.proxy.workers.Go(func() {
+		self.runKeyStateAlone(keyState)
+	})
 	self.flushWithLock(time.Now())
 }
 

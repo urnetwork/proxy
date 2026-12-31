@@ -201,6 +201,50 @@ func TestOpenVpnFailureLeavesNoSessionLocked(t *testing.T) {
 	}
 }
 
+// The first key is read under its session's lock, as every other read of the keys: a
+// key set while the lock is held is the one that runs.
+func TestOpenVpnFirstKeyIsReadUnderItsSessionsLock(t *testing.T) {
+	pki := newOvpnTestPki(t, OpenVpnProfileTls{})
+	bridge := newOvpnTestBridge(t, pki, "127.0.0.1", nil)
+	ctx, cancel := context.WithCancel(bridge.proxy.ctx)
+	// an ended session, whose key ends in its handshake
+	cancel()
+	transport := &ovpnUdpTransport{}
+	addr := netip.MustParseAddrPort("192.0.2.7:1194")
+	transport.addr.Store(&addr)
+	session := &ovpnSession{
+		proxy: bridge.proxy, transport: transport, ctx: ctx, cancel: cancel,
+		client: &OpenVpnClient{}, keyStates: map[byte]*ovpnKeyState{},
+	}
+	started := make(chan struct{})
+	func() {
+		session.lock.Lock()
+		defer session.lock.Unlock()
+		go func() {
+			defer close(started)
+			session.start()
+		}()
+		// a key read now is none, and running it is a counted failure
+		for range 200 {
+			if bridge.proxy.Stats().Failures != 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		session.newKeyState(0, time.Now())
+	}()
+	<-started
+	for deadline := time.Now().Add(30 * time.Second); !session.isClosed(); {
+		if deadline.Before(time.Now()) {
+			t.Fatal("the ended session's key did not end")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if failures := bridge.proxy.Stats().Failures; failures != 0 {
+		t.Fatalf("%d failures: the first key was read without its session's lock", failures)
+	}
+}
+
 // A key negotiated inside a session fails on a goroutine of its own, as the first
 // key's does.
 func TestOpenVpnKeyFailureEndsItsSessionAlone(t *testing.T) {
